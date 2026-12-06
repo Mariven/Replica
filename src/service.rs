@@ -32,7 +32,7 @@ fn launchctl(args: &[&str]) -> Result<String> {
     let out = Command::new("launchctl").args(args).output().context("running launchctl")?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if !out.status.success() {
-        bail!("launchctl {} failed: {}", args.join(" "), text.trim());
+        bail!("launchctl {} failed with status {}: {}", args.join(" "), out.status.code().unwrap_or(-1), text.trim());
     }
     Ok(text)
 }
@@ -46,6 +46,26 @@ fn loaded() -> bool {
 fn running_pid() -> Option<u32> {
     let text = launchctl(&["print", &target()]).ok()?;
     text.lines().find_map(|l| l.trim().strip_prefix("pid = ")).and_then(|p| p.trim().parse().ok())
+}
+
+/// True while a process with this pid exists.
+fn alive(pid: u32) -> bool {
+    // SAFETY: kill with signal 0 only checks that the process exists and sends nothing.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Unload the service and wait until launchd has let go of it and its process has exited. Replica finishes the file it is writing before it exits, so the wait can take a few seconds.
+fn unload() -> Result<()> {
+    let pid = running_pid();
+    launchctl(&["bootout", &target()])?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while loaded() || pid.is_some_and(alive) {
+        if Instant::now() > deadline {
+            bail!("replica did not stop within a minute");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// Escape text for a property list string.
@@ -95,8 +115,12 @@ fn wait_until_answering(config: &Path) -> Option<String> {
     let port = cli::Port::FromConfig(config.to_path_buf());
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if let Ok(text) = cli::status(&port, true) {
-            return text.split("\"pid\":").nth(1).and_then(|s| s.split(',').next()).map(str::to_owned);
+        // The process that answers must be the one launchd runs now, and an older process that is still exiting does not count.
+        if let (Some(expected), Ok(text)) = (running_pid(), cli::status(&port, true)) {
+            let answered = text.split("\"pid\":").nth(1).and_then(|s| s.split(',').next()).map(str::to_owned);
+            if answered == Some(expected.to_string()) {
+                return answered;
+            }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -120,7 +144,7 @@ pub fn start(config: &Path) -> Result<String> {
     if current != text {
         // launchd reads the file only when it loads the service. After a change to the file, the service has to be unloaded and loaded again.
         if loaded() {
-            launchctl(&["bootout", &target()])?;
+            unload()?;
         }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -145,7 +169,7 @@ pub fn stop() -> Result<String> {
     if !loaded() {
         return Ok("replica is not running".into());
     }
-    launchctl(&["bootout", &target()])?;
+    unload()?;
     launchctl(&["disable", &target()])?;
     Ok("replica is stopped. It stays stopped until you run `replica start`".into())
 }
@@ -156,7 +180,7 @@ pub fn restart() -> Result<String> {
         bail!("replica is not running. Run `replica start` to start it");
     }
     launchctl(&["kickstart", "-k", &target()])?;
-    Ok("replica is restarting".into())
+    Ok("replica restarted".into())
 }
 
 #[cfg(test)]

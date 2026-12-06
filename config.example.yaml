@@ -1,4 +1,4 @@
-# Copy this file to ~/.config/replica/config.yaml and change the paths to your own folders. `replica check` looks for mistakes in it. `replica explain` shows how replica reads each job.
+# Copy this file to config.yaml in the same folder and change the paths to your own folders. `replica check` looks for mistakes in it. `replica explain` shows how replica reads each job.
 # Paths must be absolute or start with ~. Under launchd, replica runs with / as its working folder.
 
 state: ~/scripts/replica/live  # Replica keeps its database, archive, and logs in this folder.

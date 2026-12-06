@@ -50,14 +50,10 @@ cargo install --path .
 
 Cargo puts the `replica` command in `~/.cargo/bin`, a folder on your PATH.
 
-Replica reads its config from `~/.config/replica/config.yaml`. Create that folder and copy the example config into it:
+Replica reads its config from `config.yaml` in this folder, the folder you installed it from. Copy the example config there:
 
 ```sh
-mkdir -p ~/.config/replica
-```
-
-```sh
-cp config.example.yaml ~/.config/replica/config.yaml
+cp config.example.yaml config.yaml
 ```
 
 In the copy, change the paths to your own folders. Then check it for mistakes:

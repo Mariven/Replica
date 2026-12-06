@@ -228,7 +228,7 @@ The executor runs the command on the staged blob, stores the output as a new blo
     replica forget JOB LOCATION
     replica run [--once] [--read-only]
 
-Commands read the config at `--config PATH`, or at `~/.config/replica/config.yaml` by default. `status`, `history`, and the control commands talk to the running replica over the dashboard port. They take the port from the config, or from `--port N`.
+Commands read the config given with `--config PATH`. Without that option, they read `config.yaml` in the folder replica was installed from. `status`, `history`, and the control commands talk to the running replica over the dashboard port. They take the port from the config, or from `--port N`.
 
 `check` loads the config and reports problems. `explain` shows how replica reads each job: its profiles and variables, its patterns with their roots, its locations, the flow closure, and the resolver. `plan` lists the operations of the next sync and changes nothing. `forget` drops the records of a location, given by id, after the folder behind it was replaced instead of moved. Run `forget` only while replica is stopped.
 

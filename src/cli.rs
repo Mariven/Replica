@@ -42,7 +42,7 @@ Other:
     run                        run replica in this terminal instead of in the background
 
 Options:
-    --config PATH              use this config file instead of ~/.config/replica/config.yaml
+    --config PATH              use this config file instead of config.yaml in the replica folder
     --port N                   connect to the running replica on port N instead of the dashboard port in the config
     --once                     with run: sync once, then exit
     --read-only                with run: start with read-only mode on
@@ -50,7 +50,7 @@ Options:
 
 /// Default config file, used when --config is absent.
 pub fn default_config() -> PathBuf {
-    path_arg("~/.config/replica/config.yaml")
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/config.yaml"))
 }
 
 /// Parsed command line.
@@ -357,7 +357,7 @@ pub fn forget(path: &Path, job: &str, location: &str) -> Result<String> {
 
 /// Send an HTTP request to the running replica, and return the status code and the body.
 fn request(port: u16, method: &str, path: &str) -> Result<(u16, String)> {
-    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).with_context(|| format!("replica is not running, since nothing answers on port {port}. Run `replica start` to start it"))?;
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).map_err(|_| anyhow::anyhow!("not running, since nothing answers on port {port}. Run `replica start` to start it"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n")?;
     let mut text = String::new();
