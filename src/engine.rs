@@ -1,6 +1,10 @@
-//! The engine runs cycles over the configured jobs. For each job it expands the sides into locations, skips the job if its roots overlap another's, and finds the keys. For each key it observes the file at each location, decides what each location should hold, and applies the plan. A key whose files all match their records is skipped. When the job is read_only, the engine reports the plan and writes nothing.
+//! Engine for running sync cycles over the configured jobs.
 //!
-//! A condition that persists across cycles, such as a conflict, is reported when it appears and again when it changes, and stays quiet in between.
+//! For each job, the engine expands the sides into locations, skips the job if its roots overlap another job's roots, and finds the keys.
+//! For each key, it observes the file at each location, decides what each location should hold, and applies the plan. Keys whose files all match their records are left alone.
+//! While a job is read-only, the engine reports the plan and changes no files.
+//!
+//! Conditions lasting across cycles, such as a conflict, get reported when they appear and again when they change. Between those moments the engine stays quiet about them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash as _, Hasher};
@@ -23,17 +27,17 @@ use crate::observe::{Recorded, Observation, Snapshot, Transition, classify};
 use crate::side::{Key, Location, Side, discover_keys, display_names};
 use crate::store::{Intent, Noted, RecordMap, Store, to_epoch_ms};
 
-/// Set by a signal handler or a dashboard command. The engine checks it between keys and ends the cycle early when it is set.
+/// Set by a signal handler or a dashboard command. Between keys, the engine checks this flag and ends the cycle early once it is set.
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
-// Keys for tracking job-wide conditions in `outcomes`. They start with a NUL character so they cannot collide with the canonical text of a real key.
+// Keys for tracking job-wide conditions in `outcomes`. A leading NUL character keeps them apart from the canonical text of real keys.
 const KEY_EXPAND: &str = "\0expand";
 const KEY_OVERLAP: &str = "\0overlap";
 const KEY_ROOT: &str = "\0root";
 const KEY_WALK: &str = "\0walk";
 const KEY_ERROR: &str = "\0error";
 
-/// A job from the configuration, in the form the engine runs.
+/// Configured job, in the form the engine runs.
 pub struct Job {
     pub name: String,
     pub sides: Vec<Side>,
@@ -43,9 +47,9 @@ pub struct Job {
     pub ignore: Vec<GlobMatcher>,
     pub ignore_text: Vec<String>,
     pub copy_times: bool,
-    /// Whether the job's read_only starts closed.
+    /// True if the job starts in read-only mode.
     pub read_only_default: bool,
-    /// Whether the watcher registers the job's roots.
+    /// True if the watcher registers the job's roots.
     pub watch: bool,
     pub actions: Actions,
     /// Transform commands for each edge, keyed by (from side, to side).
@@ -54,7 +58,7 @@ pub struct Job {
 }
 
 impl Job {
-    /// A hash of the settings that affect decisions. If it differs from the stored fingerprint, the engine decides each key again instead of skipping the settled ones, until an ungated cycle stores the new fingerprint.
+    /// Hash the settings that affect decisions. When the hash differs from the stored fingerprint, the engine decides each key again, settled keys included. Once a cycle runs outside read-only mode, it stores the new fingerprint.
     pub fn fingerprint(&self) -> String {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for side in &self.sides {
@@ -77,7 +81,7 @@ impl Job {
     }
 }
 
-/// The global read_only and the per-job read_only, held in memory. While a read_only is closed, the engine still finds keys and plans, but it writes nothing to the files or the database.
+/// Read-only flags kept in memory, for all jobs and for each job. While read-only mode is on, the engine still finds keys and makes plans, but it changes no files and writes nothing to the database.
 #[derive(Default)]
 pub struct ReadOnlyFlags {
     global: AtomicBool,
@@ -85,33 +89,33 @@ pub struct ReadOnlyFlags {
 }
 
 impl ReadOnlyFlags {
-    /// True when the global read_only is closed.
+    /// True when read-only mode is on for all jobs.
     pub fn all_read_only(&self) -> bool {
         self.global.load(Ordering::Relaxed)
     }
 
-    /// True when the job's own read_only is closed, ignoring the global read_only.
+    /// True when read-only mode is on for this job itself. This check leaves out the setting for all jobs.
     pub fn job_flag(&self, job: &str) -> bool {
         *self.jobs.lock().unwrap().get(job).unwrap_or(&false)
     }
 
-    /// True when the global read_only or the job's read_only is closed.
+    /// True when read-only mode is on for this job, either directly or through the setting for all jobs.
     pub fn is_read_only(&self, job: &str) -> bool {
         self.all_read_only() || self.job_flag(job)
     }
 
-    /// Opens or closes the global read_only in memory only.
+    /// Turn read-only mode on or off for all jobs, in memory only.
     pub fn set_global(&self, read_only: bool) {
         self.global.store(read_only, Ordering::Relaxed);
     }
 
-    /// Opens or closes a job's read_only in memory only.
+    /// Turn read-only mode on or off for a job, in memory only.
     pub fn set_job(&self, job: &str, read_only: bool) {
         self.jobs.lock().unwrap().insert(job.into(), read_only);
     }
 }
 
-/// Runs cycles over the jobs, using the database, the blob store, and a disk for file operations.
+/// Engine for running cycles over the jobs. It works through the database, the blob store, and a disk for file operations.
 pub struct Engine {
     pub store: Store,
     pub blobs: Blobs,
@@ -119,33 +123,33 @@ pub struct Engine {
     pub jobs: Vec<Job>,
     pub hooks: Vec<Hook>,
     pub read_only: Arc<ReadOnlyFlags>,
-    /// Paths the daemon itself writes to. No root may contain one of these paths or lie inside one.
+    /// Paths where replica writes its own data. A root that contains one of these paths, or lies inside one, counts as an overlap.
     pub reserved: Vec<PathBuf>,
-    /// The directory actions and transforms run in, which is the state folder.
+    /// Working directory for actions and transforms: the state folder.
     pub workdir: PathBuf,
-    /// A hash of the last reported outcome for each (job, key). The engine compares new outcomes against it, so a condition that persists is reported only when it appears or changes.
+    /// Hash of the last reported outcome for each (job, key). By comparing new outcomes against these hashes, the engine reports a lasting condition only when it appears or changes.
     outcomes: Mutex<BTreeMap<(String, String), u64>>,
-    /// Jobs whose stored fingerprint differs from the configured one. Their keys are decided in full on each cycle until an ungated cycle stores the new fingerprint.
+    /// Jobs with a stored fingerprint different from the configured one. Each cycle decides all of their keys until a cycle outside read-only mode stores the new fingerprint.
     stale_policy: Mutex<BTreeSet<String>>,
 }
 
-/// Counts of the operations applied and the errors in a cycle.
+/// Operation and error counts for a cycle.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CycleSummary {
     pub ops: usize,
     pub errors: usize,
 }
 
-/// The observed state of a key at each location, used by both the cycle and the report.
+/// Observed state of a key at each location, for use by both the cycle and the report.
 struct Inspection {
     situation: Situation,
-    /// No location has the file.
+    /// True if the file is missing at each location.
     all_missing: bool,
-    /// Each location matches its record, no hold is open on the key, and no full pass was asked for, so the key can be skipped.
+    /// True if the cycle can leave the key alone: each location matches its record, the key has no unresolved marks, and no full pass is due.
     settled: bool,
 }
 
-/// The keys found for a job, along with the folders the walk could not read and the recorded keys that the patterns or the ignore list now exclude.
+/// Keys found for a job, plus the folders the walk failed to read and the recorded keys now excluded by the patterns or the ignore list.
 struct Discovery {
     keys: BTreeSet<Key>,
     failures: Vec<String>,
@@ -153,7 +157,7 @@ struct Discovery {
 }
 
 impl Engine {
-    /// Builds an engine. A job's read_only starts closed if its configuration or its persisted flag says so.
+    /// Build an engine. A job starts in read-only mode if its configuration or its saved flag turns read-only mode on.
     pub fn new(store: Store, blobs: Blobs, disk: Box<dyn Disk>, jobs: Vec<Job>, hooks: Vec<Hook>, workdir: PathBuf) -> Engine {
         let read_only = ReadOnlyFlags::default();
         let mut stale = BTreeSet::new();
@@ -172,26 +176,26 @@ impl Engine {
         Engine { store, blobs, disk, jobs, hooks, read_only: Arc::new(read_only), reserved: Vec::new(), workdir, outcomes: Mutex::default(), stale_policy: Mutex::new(stale) }
     }
 
-    /// Opens or closes the global read_only and persists the flag across restarts.
+    /// Turn read-only mode on or off for all jobs, and save the flag for later restarts.
     pub fn set_all_read_only(&self, read_only: bool) {
         self.read_only.set_global(read_only);
         let _ = self.store.set_flag("read_only", read_only);
     }
 
-    /// Opens or closes a job's read_only and persists the flag across restarts.
+    /// Turn read-only mode on or off for a job, and save the flag for later restarts.
     pub fn set_job_read_only(&self, job: &str, read_only: bool) {
         self.read_only.set_job(job, read_only);
         let _ = self.store.set_flag(&format!("read_only.{job}"), read_only);
     }
 
-    /// Passes an event to each hook.
+    /// Pass an event to each hook.
     pub fn emit(&self, event: Event) {
         for hook in &self.hooks {
             hook(&event);
         }
     }
 
-    /// Stores a hash of `value` under (job, key) and returns true if it differs from the last one stored, or if nothing was stored yet.
+    /// Store a hash of `value` under (job, key). Return true if the hash differs from the previous one or if there was no previous one.
     fn changed(&self, job: &str, key: &str, value: &str) -> bool {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         value.hash(&mut h);
@@ -199,14 +203,14 @@ impl Engine {
         self.outcomes.lock().unwrap().insert((job.to_owned(), key.to_owned()), digest) != Some(digest)
     }
 
-    /// Clears the stored outcome for (job, key), so the condition is reported again if it comes back.
+    /// Clear the stored outcome for (job, key). A condition that returns afterward gets reported again.
     fn clear_outcome(&self, job: &str, key: &str) {
         self.outcomes.lock().unwrap().remove(&(job.to_owned(), key.to_owned()));
     }
 
-    /// Reports and removes the intent rows left by a process that died mid-plan.
+    /// Report each interrupted plan left in the journal by an earlier process, and remove its row. Staged blobs from that process are cleaned up as well.
     pub fn recover(&self) -> Result<Vec<Intent>> {
-        let stale = self.store.stale_intents()?;
+        let stale = self.store.unfinished_intents()?;
         for intent in &stale {
             self.emit(Event::Interrupted { job: intent.job.clone(), key: intent.key.to_string(), detail: intent.detail.clone() });
             self.store.clear_intent(&intent.job, &intent.key)?;
@@ -215,12 +219,12 @@ impl Engine {
         Ok(stale)
     }
 
-    /// Expands a job's sides into locations through the engine's disk.
+    /// Expand a job's sides into locations through the engine's disk.
     pub fn expand(&self, job: &Job) -> Result<Vec<Location>> {
         expand(job, self.disk.as_ref())
     }
 
-    /// Expands each job, or only the named ones, and returns the successes and the failures separately, by job index.
+    /// Expand each job, or the named jobs alone, and return the successes and failures as separate lists keyed by job index.
     fn expand_all(&self, only: Option<&BTreeSet<String>>) -> (Vec<(usize, Vec<Location>)>, Vec<(usize, String)>) {
         let mut expanded = Vec::new();
         let mut failed = Vec::new();
@@ -236,7 +240,7 @@ impl Engine {
         (expanded, failed)
     }
 
-    /// Runs a cycle over all jobs, or only over the named ones.
+    /// Run a cycle over all jobs, or over the named jobs alone.
     pub fn cycle(&self, only: Option<&BTreeSet<String>>) -> Result<CycleSummary> {
         let started = Instant::now();
         let mut summary = CycleSummary::default();
@@ -251,7 +255,7 @@ impl Engine {
         for (i, _) in &expanded {
             self.clear_outcome(&self.jobs[*i].name, KEY_EXPAND);
         }
-        // Overlaps are checked across all jobs, even ones outside this cycle, because a fan-out location in a skipped job can overlap a root in one that runs.
+        // Check overlaps across all jobs, including jobs outside this cycle. A split location in a job left out of this cycle can still overlap a root in a job that runs.
         let all = if only.is_some() { self.expand_all(None).0 } else { expanded.clone() };
         let conflicts = footprint_conflicts(&self.jobs, &all, &self.reserved);
         let skip: BTreeSet<usize> = conflicts.iter().flat_map(|c| c.jobs.iter().copied()).collect();
@@ -299,15 +303,15 @@ impl Engine {
         Ok(summary)
     }
 
-    /// Records each location's pattern in the database. If a location's pattern changed, its records are dropped, unless the job is read_only. Returns true if any location now starts without records.
+    /// Save each location's pattern in the database. When a location's pattern changed, drop its records, unless the job is read-only. Return true if some location now starts without records.
     fn note_locations(&self, job: &Job, locations: &[Location]) -> Result<bool> {
         let read_only = self.read_only.is_read_only(&job.name);
         let mut fresh = false;
         for r in locations {
             match self.store.note_location(&job.name, r.id(), Path::new(r.pattern.text()))? {
                 Noted::Same => {}
-                // A new location has no records, so keys that are settled among the other locations must be decided again to fill it.
-                // Under a read_only no files are written, so the row is removed and the location stays new until an ungated cycle fills it.
+                // New locations have no records. Keys settled among the other locations need deciding again to fill the new one.
+                // In read-only mode, forget the row again. That way the location stays new until a cycle outside read-only mode fills it.
                 Noted::New => {
                     fresh = true;
                     if read_only {
@@ -320,7 +324,7 @@ impl Engine {
                         self.store.forget_location(&job.name, r.id())?;
                         fresh = true;
                     } else {
-                        // Under a read_only, the old pattern is written back so the move is reported again when the read_only opens.
+                        // In read-only mode, write the old pattern back. Replica then reports the move again once read-only mode is off.
                         self.store.note_location(&job.name, r.id(), Path::new(&previous))?;
                     }
                 }
@@ -329,7 +333,7 @@ impl Engine {
         Ok(fresh)
     }
 
-    /// Finds a job's keys from the files under each location and the keys in its records. A recorded key that the patterns or the ignore list now exclude is returned as dropped.
+    /// Find a job's keys from the files under each location and from its records. Recorded keys now excluded by the patterns or the ignore list go in the dropped list.
     fn discover(&self, job: &Job, locations: &[Location], records: &RecordMap) -> Result<Discovery> {
         let mut keys = BTreeSet::new();
         let mut failures = Vec::new();
@@ -338,7 +342,7 @@ impl Engine {
             failures.extend(found.failures);
             keys.extend(found.keys);
         }
-        // A key is kept if each location can place it at a path that matches its pattern and is not ignored.
+        // Keep a key if each location can place it at a path matching its pattern and outside the ignore list.
         let admitted = |key: &Key| locations.iter().all(|r| match r.locate(key) {
             Ok(path) => r.pattern.matches(&path).is_some() && !r.pattern.tail(&path).is_some_and(|t| job.ignore.iter().any(|g| g.is_match(&t))),
             Err(_) => false,
@@ -356,14 +360,14 @@ impl Engine {
         Ok(Discovery { keys, failures, dropped })
     }
 
-    /// A message about the first location whose root folder is missing although it has recorded files. Its volume may be unmounted, so the daemon skips the job instead of treating the files as deleted.
+    /// Return a message for the first location with recorded files and a missing root folder. The volume may be unmounted. In that case the job waits for the folder instead of recording the files as deleted.
     fn unavailable_root(&self, locations: &[Location], records: &RecordMap) -> Option<String> {
         locations.iter().find(|r| {
             !self.disk.is_dir(r.root()) && records.values().any(|by| matches!(by.get(r.id()), Some(Recorded::Snapshot(_))))
-        }).map(|r| format!("{} has records but the folder is missing; treating it as unavailable, not deleted", r.root().display()))
+        }).map(|r| format!("{} has recorded files, but the folder is missing. Replica waits for it to come back instead of treating the files as deleted.", r.root().display()))
     }
 
-    /// Observes a key at each location and compares each file with its record.
+    /// Observe a key at each location and compare each file with its record.
     fn inspect(&self, locations: &[Location], key: &Key, records: &RecordMap, unresolved: &BTreeSet<String>, full: bool) -> Result<Inspection> {
         let text = key.canonical();
         let by_location = records.get(&text);
@@ -373,7 +377,7 @@ impl Engine {
             let recorded = by_location.and_then(|m| m.get(r.id())).cloned().unwrap_or(Recorded::None);
             let path = r.locate(key)?;
             let observation = observe(self.disk.as_ref(), &path, recorded.snapshot());
-            // A location with no file and no record has nothing to decide. A file without a record is new, so the key has to be decided.
+            // Locations with no file and no record need no decision. A file without a record is new. Its key then needs a decision.
             all_recorded &= recorded.is_recorded() || observation == Observation::Missing;
             slots.push(Slot { id: r.id().to_owned(), side: r.side.clone(), path, recorded, observation });
         }
@@ -382,7 +386,11 @@ impl Engine {
         Ok(Inspection { situation: Situation { slots }, all_missing, settled })
     }
 
-    /// Runs a job's part of the cycle. It records the locations, returns early if a root is unavailable, finds the keys, and then decides and applies each key.
+    /// Run a job's part of the cycle:
+    /// 1. Save the locations.
+    /// 2. Return early if a root is unavailable.
+    /// 3. Find the keys.
+    /// 4. Decide and apply each key.
     fn run_job(&self, job: &Job, locations: &[Location]) -> Result<CycleSummary> {
         let mut summary = CycleSummary::default();
         let fresh = self.note_locations(job, locations)?;
@@ -442,7 +450,7 @@ impl Engine {
         Ok(summary)
     }
 
-    /// Runs the job's action for a trigger, if it has one, with `job` added to the variables.
+    /// Run the job's action for a trigger, if it has one, with `job` added to the variables.
     fn fire(&self, job: &Job, trigger: Trigger, vars: &[(&str, &str)]) {
         if job.actions.is_empty() {
             return;
@@ -454,7 +462,7 @@ impl Engine {
         }
     }
 
-    /// Decides a key and applies the plan, or only reports it if the job is read_only. Returns the number of operations applied.
+    /// Decide a key and apply the plan. In read-only mode, report the plan instead. Return the number of operations applied.
     fn resolve_key(&self, job: &Job, locations: &[Location], key: &Key, records: &RecordMap, unresolved: &BTreeSet<String>, names: &BTreeMap<&str, &str>, full: bool, read_only: bool) -> Result<usize> {
         let text = key.to_string();
         let canonical = key.canonical();
@@ -474,7 +482,7 @@ impl Engine {
         let ops = assignment.ops(&insp.situation);
         let skipped_text = |a: &Assignment| a.skipped.iter().map(|(id, reason)| format!("{}: {reason}", names.get(id.as_str()).unwrap_or(&id.as_str()))).collect::<Vec<_>>();
         if read_only {
-            // The held plan is reported again only if the plan or the observed content changes.
+            // Report a blocked plan again only when the plan or the observed content changes.
             let plan = describe_plan(names, &ops);
             let reasons = skipped_text(&assignment);
             let content: Vec<String> = insp.situation.slots.iter().map(|s| match &s.observation {
@@ -514,7 +522,7 @@ impl Engine {
             }
         } else if assignment.skipped.is_empty() {
             self.clear_outcome(&job.name, &canonical);
-            self.emit(Event::Synced { job: job.name.clone(), key: text.clone(), ops: 0, detail: "records aligned, no files changed".into(), paths: Vec::new() });
+            self.emit(Event::Synced { job: job.name.clone(), key: text.clone(), ops: 0, detail: "only the records changed".into(), paths: Vec::new() });
         }
         let reasons = skipped_text(&assignment);
         if !reasons.is_empty() && self.changed(&job.name, &canonical, &format!("skipped\n{}", reasons.join("\n"))) {
@@ -526,7 +534,7 @@ impl Engine {
         Ok(n)
     }
 
-    /// Builds a report of each job by inspecting its keys the same way a cycle does, without writing anything.
+    /// Build a report of each job by inspecting its keys as a cycle does, with nothing written.
     pub fn report(&self) -> Report {
         let (expanded, failed) = self.expand_all(None);
         let conflicts = footprint_conflicts(&self.jobs, &expanded, &self.reserved);
@@ -542,7 +550,7 @@ impl Engine {
                 continue;
             }
             let Some((_, locations)) = expanded.iter().find(|(j, _)| *j == i) else {
-                let error = failed.iter().find(|(j, _)| *j == i).map(|(_, e)| e.clone()).unwrap_or_else(|| "could not expand sides".into());
+                let error = failed.iter().find(|(j, _)| *j == i).map(|(_, e)| e.clone()).unwrap_or_else(|| "failed to expand sides".into());
                 jobs.push(failed_with(error));
                 continue;
             };
@@ -554,7 +562,7 @@ impl Engine {
         Report { jobs, all_read_only: self.read_only.all_read_only() }
     }
 
-    /// Builds the report for a job: its sides, its locations, and a row for each key with the plan for the next cycle.
+    /// Build the report for a job: its sides, its locations, and a row for each key with the plan for the next cycle.
     fn report_job(&self, job: &Job, locations: &[Location]) -> Result<JobReport> {
         let sides = job.sides.iter().map(|s| {
             let mut notes = Vec::new();
@@ -579,7 +587,7 @@ impl Engine {
         }
         let found = self.discover(job, locations, &records)?;
         let unresolved = self.store.unresolved_for(&job.name)?;
-        // Each key is decided in full under the same conditions as in a cycle: the policy changed, or the database has not seen one of the locations.
+        // Decide all keys in full under the same conditions as a cycle does: after a policy change, or when the database lacks one of the locations.
         let mut full = self.stale_policy.lock().unwrap().contains(&job.name);
         for r in locations {
             full |= !self.store.location_known(&job.name, r.id())?;
@@ -606,7 +614,7 @@ impl Engine {
     }
 }
 
-/// Expands a job's sides into locations through a disk.
+/// Expand a job's sides into locations through a disk.
 pub fn expand(job: &Job, disk: &dyn Disk) -> Result<Vec<Location>> {
     let mut out = Vec::new();
     for side in &job.sides {
@@ -615,7 +623,7 @@ pub fn expand(job: &Job, disk: &dyn Disk) -> Result<Vec<Location>> {
     Ok(out)
 }
 
-/// Observes the file at a path. If its size and mtime match the record to the millisecond, the recorded hash is reused instead of reading the file.
+/// Observe the file at a path. When its size and modification time match the record to the millisecond, reuse the recorded hash and skip reading the file.
 pub fn observe(disk: &dyn Disk, path: &Path, record: Option<&Snapshot>) -> Observation {
     let meta = match disk.stat(path) {
         Ok(Some(m)) => m,
@@ -623,7 +631,7 @@ pub fn observe(disk: &dyn Disk, path: &Path, record: Option<&Snapshot>) -> Obser
         Err(e) => return Observation::Unreadable(e.to_string()),
     };
     if meta.kind != EntryKind::File {
-        return Observation::Unreadable(format!("{} is not a regular file", path.display()));
+        return Observation::Unreadable(format!("expected a regular file at {}", path.display()));
     }
     if let Some(r) = record {
         if to_epoch_ms(r.mtime) == to_epoch_ms(meta.mtime) && r.size == meta.size {
@@ -641,27 +649,27 @@ pub fn observe(disk: &dyn Disk, path: &Path, record: Option<&Snapshot>) -> Obser
     }
 }
 
-/// Classifies a slot's transition, for the dashboard.
+/// Classify a slot's transition for the dashboard.
 pub fn transition_of(recorded: &Recorded, observation: &Observation) -> Transition {
     classify(recorded, observation)
 }
 
-/// An overlap between two location footprints, or between a footprint and a reserved path.
+/// Overlap between two location footprints, or between a footprint and a reserved path.
 pub struct Conflict {
-    /// The jobs involved, as indexes into the engine's job list.
+    /// Jobs involved, as indexes into the engine's job list.
     pub jobs: Vec<usize>,
     pub message: String,
     /// True if the overlap is with a reserved path instead of another location.
     pub reserved: bool,
 }
 
-/// Finds each pair of location footprints where one lies inside the other, and each footprint that overlaps a reserved path.
+/// Find each pair of location footprints where one lies inside the other, plus each footprint overlapping a reserved path.
 pub fn footprint_conflicts(jobs: &[Job], expanded: &[(usize, Vec<Location>)], reserved: &[PathBuf]) -> Vec<Conflict> {
     let mut items: Vec<(PathBuf, usize, &Location)> = expanded.iter().flat_map(|(i, rs)| rs.iter().map(move |r| (r.pattern.footprint(), *i, r))).collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Vec::new();
     for (i, (fa, ra, a)) in items.iter().enumerate() {
-        // The list is sorted, so footprints under fa come right after it and the scan can stop at the first one outside it.
+        // In the sorted list, footprints under fa come right after it. `take_while` stops at the first footprint outside fa.
         for (fb, rb, b) in items[i + 1..].iter().take_while(|(fb, _, _)| fb.starts_with(fa)) {
             out.push(Conflict {
                 jobs: if ra == rb { vec![*ra] } else { vec![(*ra).min(*rb), (*ra).max(*rb)] },
@@ -673,7 +681,7 @@ pub fn footprint_conflicts(jobs: &[Job], expanded: &[(usize, Vec<Location>)], re
             if r.starts_with(fa) || fa.starts_with(r) {
                 out.push(Conflict {
                     jobs: vec![*ra],
-                    message: format!("{} ({}/{}) overlaps {}, which location itself writes", fa.display(), jobs[*ra].name, a.id(), r.display()),
+                    message: format!("{} ({}/{}) overlaps {}, where replica keeps its own files", fa.display(), jobs[*ra].name, a.id(), r.display()),
                     reserved: true,
                 });
             }
@@ -682,13 +690,13 @@ pub fn footprint_conflicts(jobs: &[Job], expanded: &[(usize, Vec<Location>)], re
     out
 }
 
-/// A problem found by `check`, with a flag for whether it involves a reserved path.
+/// Problem found by `check`, with a flag for whether it involves a reserved path.
 pub struct Problem {
     pub message: String,
     pub reserved: bool,
 }
 
-/// Expands each job and lists the expansion failures and overlapping footprints. The check subcommand and the daemon's startup both use it.
+/// Expand each job, then list the expansion failures plus the overlapping footprints. Both the `check` subcommand and replica's startup call this function.
 pub fn check(jobs: &[Job], reserved: &[PathBuf], disk: &dyn Disk) -> Vec<Problem> {
     let mut problems = Vec::new();
     let mut expanded = Vec::new();
@@ -702,31 +710,31 @@ pub fn check(jobs: &[Job], reserved: &[PathBuf], disk: &dyn Disk) -> Vec<Problem
     problems
 }
 
-/// The state of each job, with the global read_only.
+/// State of each job, plus whether read-only mode is on for all jobs.
 pub struct Report {
     pub jobs: Vec<JobReport>,
     pub all_read_only: bool,
 }
 
-/// The state of a job. The variants run from worst to best, so the minimum across jobs gives the overall state.
+/// Overall state of a job. Variants are ordered from worst to best. For the overall state across jobs, take the minimum.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JobState {
     Error,
-    /// A root with recorded files is missing, so the job is skipped until it comes back.
+    /// Missing root folder with recorded files. Until the folder comes back, the job waits.
     Unavailable,
-    /// Some keys await a sync.
+    /// Keys waiting for the next sync, with their count.
     Waiting(usize),
-    /// Some keys have plans, but a read_only holds them back.
+    /// Keys with plans blocked by read-only mode, with their count.
     Blocked(usize),
-    /// Part of a tree could not be read.
+    /// Part of a folder tree was unreadable.
     Degraded,
-    /// A configured folder does not exist yet.
+    /// Configured folder yet to be created.
     FolderMissing,
     InSync,
 }
 
 impl JobState {
-    /// The state's name in `status.json`.
+    /// Name of the state in `status.json`.
     pub fn word(&self) -> &'static str {
         match self {
             JobState::Error => "error",
@@ -740,7 +748,7 @@ impl JobState {
     }
 }
 
-/// The report for a job, as the dashboard shows it.
+/// Report for a job, as the dashboard shows it.
 pub struct JobReport {
     pub name: String,
     pub sides: Vec<SideView>,
@@ -753,7 +761,7 @@ pub struct JobReport {
 }
 
 impl JobReport {
-    /// Counts the rows waiting a sync and the rows a read_only holds back, in that order. Only rows with a plan can be held. A row with a hold note and no plan counts as waiting whether the read_only is open or closed.
+    /// Count the rows waiting for a sync and the rows blocked by read-only mode, in that order. Read-only mode blocks only rows with a plan. Rows with a skip note and no plan count as waiting whether read-only mode is on or off.
     pub fn counts(&self, all_read_only: bool) -> (usize, usize) {
         let read_only = all_read_only || self.read_only;
         let planned = self.rows.iter().filter(|r| !r.plan.is_empty()).count();
@@ -761,7 +769,7 @@ impl JobReport {
         if read_only { (noted, planned) } else { (planned + noted, 0) }
     }
 
-    /// The job's overall state, taken from the worst condition that applies.
+    /// Work out the job's overall state from the worst condition that applies.
     pub fn state(&self, all_read_only: bool) -> JobState {
         if self.error.is_some() {
             return JobState::Error;
@@ -786,13 +794,13 @@ impl JobReport {
     }
 }
 
-/// A side as the dashboard lists it.
+/// Side as listed on the dashboard.
 pub struct SideView {
     pub name: String,
     pub notes: Vec<String>,
 }
 
-/// A location, shown as a column on the dashboard.
+/// Location shown as a column on the dashboard.
 pub struct LocationView {
     pub side: String,
     pub id: String,
@@ -802,7 +810,7 @@ pub struct LocationView {
     pub pattern: String,
 }
 
-/// A key's row on the dashboard: a cell for each location, the plan for the next cycle, and a note explaining any hold.
+/// Dashboard row for a key: a cell for each location, the plan for the next cycle, and a note explaining any skip.
 pub struct RowView {
     pub key: String,
     pub cells: Vec<CellView>,
@@ -812,24 +820,24 @@ pub struct RowView {
 }
 
 impl RowView {
-    /// True if the row has a plan or a hold note.
+    /// True if the row has a plan or a skip note.
     pub fn needs_attention(&self) -> bool {
         !self.plan.is_empty() || self.note.is_some()
     }
 }
 
-/// A cell holds the observation at a location and the transition from its recorded.
+/// Dashboard cell with the observation at a location and the transition from its record.
 pub struct CellView {
     pub observation: Observation,
     pub transition: Transition,
 }
 
-/// The kinds of change the flow carries into a side, for the explain command.
+/// List the kinds of change the flow carries into a side, for the `explain` command.
 pub fn incoming_kinds(policy: &Policy, side: &str) -> Vec<Kind> {
     Kind::ALL.into_iter().filter(|k| policy.flow.has_incoming(*k, side)).collect()
 }
 
-/// Fails if the configuration defines no jobs.
+/// Return an error if the configuration defines no jobs.
 pub fn ensure_jobs(jobs: &[Job]) -> Result<()> {
     if jobs.is_empty() {
         bail!("the configuration defines no jobs");

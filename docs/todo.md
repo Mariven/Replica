@@ -2,21 +2,24 @@
 
 ## Open questions
 
-- Should `changed` actions also run for plans held by a gate, so that a notification can say work is waiting?
-- A guard against mass deletion: when a cycle plans to delete more than some fraction of a relation's files, hold the relation until someone opens the gate. The missing-root check catches an unmounted drive, but a mounted drive emptied by mistake gets through.
-- When a proposal is held at some replica, the proposing replica's basis still advances. Should it stay as it was until the conflict is resolved? The conflict stays open either way, because the settled peers still disagree.
+- Should `changed` actions also run when read-only mode blocks a change? A notification could then say that changes are waiting.
+- Guard against mass deletion: when a sync plans to delete more than some fraction of a job's files, put the job in read-only mode until someone turns writing back on. Replica already treats a missing folder as unavailable. That check handles an unmounted drive. If someone empties a mounted drive by mistake, the check lets the deletions through.
+- When replica finds a conflict at a location and skips the change there, it still updates the record at the change's original location. Should that record keep its old value until someone settles the conflict? The conflict stays open in both cases, since the other locations still disagree.
 
 ## Mechanisms
 
-- Let a fan-out variable take its values from a list as well as from the directory listing, so that a listed folder that does not exist yet shows up as a missing replica.
-- Read presence from the directory listing instead of a stat per key. On a case-insensitive volume, a rename that only changes case then shows up as a delete and a create, instead of as two files sharing an inode.
-- Prune the records of a replica id that has been gone from both the configuration and the disk for a long time.
-- Keep the previous hash in a tombstone, so that a merge command has a base to work from.
-- A merge resolver: `a merge b` runs a three-way merge command on the two contents, with the basis or the tombstone as the base.
-- Skip `.git`, `node_modules`, and similar folders in fan-out by default, or document the `[a-z]*` constraint the example uses for this.
+- Let a split variable take values from a list in the config as well as from folders on disk. A listed folder could then appear as a missing location before anyone creates it.
+- Get the list of existing files from the directory listing, in place of calling stat for each key. If you rename a file on a case-insensitive volume and change only its letter case, replica then sees a deletion plus a new file. With stat, it sees two files with the same inode.
+- Delete the records of a location after it has been gone from both the config and the disk for a long time.
+- Keep the file's last hash in its deletion record. A merge command can then use that content as its base.
+- Add a merge resolver. With `a merge b`, replica runs a three-way merge command on the two versions of a file. The base comes from the last record, including a deletion record.
+- Skip `.git`, `node_modules`, and similar folders by default when splitting a side. The example config leaves them out with a `[a-z]*` constraint.
 
 ## Interface
 
-- A richer `replica status` that lists the waiting and held keys of each relation.
-- A menu bar app that polls `/status.json` and posts to the control routes.
-- A Windows port: forward slashes in patterns, Task Scheduler or the `windows-service` crate in place of launchd, and a tray companion.
+- Make `replica status` list the waiting and blocked keys of each job.
+- Build a menu bar app to poll `/status.json` and post to the control routes.
+- Port replica to Windows:
+    - accept forward slashes in patterns
+    - use Task Scheduler or the `windows-service` crate in place of launchd
+    - add a tray app

@@ -6,24 +6,24 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_norway::{Mapping, Value};
 
-/// Replace each `${name}` in a string with its value from `scope`. A value may contain references of its own, and these are expanded too. An unknown name or a cycle is an error.
+/// Replace each `${name}` in a string with its value from `scope`. References inside a value are expanded as well. An unknown name or a cycle is an error.
 pub fn expand_vars(text: &str, scope: &BTreeMap<String, String>) -> Result<String> {
     expand_with_stack(text, scope, false, &mut Vec::new())
 }
 
-/// Like expand_vars, but an unknown name is left as written. Commands are expanded this way because their other placeholders are filled in when the command runs.
+/// Like expand_vars, but leave an unknown name as written. Commands get this treatment: their other placeholders, such as `${key}`, are filled in when the command runs.
 pub fn expand_vars_lenient(text: &str, scope: &BTreeMap<String, String>) -> Result<String> {
     expand_with_stack(text, scope, true, &mut Vec::new())
 }
 
-/// The recursive part of expand_vars and expand_vars_lenient. `stack` holds the names being expanded, so finding one of them again means a cycle.
+/// Recursive step of expand_vars and expand_vars_lenient. `stack` holds the names under expansion. Meeting one of those names again means the references form a cycle.
 fn expand_with_stack(text: &str, scope: &BTreeMap<String, String>, lenient: bool, stack: &mut Vec<String>) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else { bail!("unclosed ${{ in {text:?}") };
+        let Some(end) = after.find('}') else { bail!("unclosed ${{ in {text:?}. End the variable name with }}") };
         let name = &after[..end];
         let Some(value) = scope.get(name) else {
             if lenient {
@@ -31,10 +31,10 @@ fn expand_with_stack(text: &str, scope: &BTreeMap<String, String>, lenient: bool
                 rest = &after[end + 1..];
                 continue;
             }
-            bail!("undefined variable ${{{name}}} in {text:?}")
+            bail!("undefined variable ${{{name}}} in {text:?}. Define it under vars, or fix the name")
         };
         if stack.iter().any(|n| n == name) {
-            bail!("circular variable reference through ${{{name}}}");
+            bail!("circular variable reference through ${{{name}}}. Change one of the variables to break the loop");
         }
         stack.push(name.to_owned());
         let expanded = expand_with_stack(value, scope, lenient, stack)?;
@@ -46,7 +46,7 @@ fn expand_with_stack(text: &str, scope: &BTreeMap<String, String>, lenient: bool
     Ok(out)
 }
 
-/// The job fields that hold commands. Unknown placeholders in them are left in place until the command runs.
+/// Job fields that hold commands. Unknown placeholders in them stay in place until the command runs.
 const COMMAND_FIELDS: [&str; 2] = ["on", "transform"];
 
 /// Expand variables in each string of a YAML value, including mapping keys. Strings under `on` and `transform` keep unknown placeholders.
@@ -54,7 +54,7 @@ pub fn expand_value(v: &Value, scope: &BTreeMap<String, String>) -> Result<Value
     expand_inner(v, scope, false)
 }
 
-/// The recursive part of expand_value. `lenient` is true inside `on` and `transform`.
+/// Recursive step of expand_value. `lenient` is true inside `on` and `transform`.
 fn expand_inner(v: &Value, scope: &BTreeMap<String, String>, lenient: bool) -> Result<Value> {
     let expand = |s: &str| if lenient { expand_vars_lenient(s, scope) } else { expand_vars(s, scope) };
     Ok(match v {
@@ -77,7 +77,7 @@ fn expand_inner(v: &Value, scope: &BTreeMap<String, String>, lenient: bool) -> R
     })
 }
 
-/// Deep-merge `over` into `base`. If both are mappings, each key of `over` is merged into the same key of `base`, or added if `base` lacks it. Otherwise `over` replaces `base`, so lists are replaced whole.
+/// Deep-merge `over` into `base`. If both are mappings, each key of `over` is merged into the same key of `base`, or added if `base` lacks it. Otherwise `over` replaces `base`. Lists count as plain values here and get replaced whole.
 pub fn deep_merge(base: &mut Value, over: &Value) {
     match (base, over) {
         (Value::Mapping(b), Value::Mapping(o)) => {
@@ -92,15 +92,15 @@ pub fn deep_merge(base: &mut Value, over: &Value) {
     }
 }
 
-/// Merge a job body over its profiles. The layers are the profile `_` if it exists, then each listed profile in order, then the body itself, and later layers win.
-/// A profile may list profiles of its own, and these are merged before it. A profile that lists itself, directly or through other profiles, is an error.
+/// Merge a job body over its profiles, in layers. First comes the profile `default` if it exists, then each listed profile in order, then the body itself. Later layers win.
+/// Profiles listed by a profile are merged before it. A profile that lists itself, directly or through other profiles, is an error.
 pub fn assemble(body: &Mapping, profiles: &Mapping) -> Result<Mapping> {
     let mut out = Value::Mapping(Mapping::new());
     if let Some(defaults) = profiles.get("default") {
         merge_profile("default", defaults, profiles, &mut out, &mut vec!["default".to_owned()])?;
     }
     for name in listed_profiles(body)? {
-        let profile = profiles.get(name.as_str()).with_context(|| format!("profile {name:?} is not defined"))?;
+        let profile = profiles.get(name.as_str()).with_context(|| format!("profile {name:?} is not defined. Define it under profiles, or fix the name"))?;
         merge_profile(&name, profile, profiles, &mut out, &mut vec![name.clone()])?;
     }
     let mut own = body.clone();
@@ -112,14 +112,14 @@ pub fn assemble(body: &Mapping, profiles: &Mapping) -> Result<Mapping> {
     }
 }
 
-/// Merge a profile into `out`, after the profiles it lists. `chain` holds the profiles being merged, so a repeat means a cycle.
+/// Merge a profile into `out`, after the profiles it lists. `chain` holds the profiles under merge. A name that shows up in it twice means the profiles list each other in a cycle.
 fn merge_profile(name: &str, profile: &Value, profiles: &Mapping, out: &mut Value, chain: &mut Vec<String>) -> Result<()> {
     let Value::Mapping(map) = profile else { bail!("profile {name:?} must be a mapping of job fields") };
     for sub in listed_profiles(map)? {
         if chain.contains(&sub) {
-            bail!("profile {sub:?} is referenced in a cycle: {}", chain.join(" -> "));
+            bail!("profiles list each other in a cycle: {} -> {sub}. Remove one of these profile entries", chain.join(" -> "));
         }
-        let inner = profiles.get(sub.as_str()).with_context(|| format!("profile {name:?} lists profile {sub:?}, which is not defined"))?;
+        let inner = profiles.get(sub.as_str()).with_context(|| format!("profile {name:?} lists profile {sub:?}, but no profile has that name. Define it under profiles, or fix the name"))?;
         chain.push(sub.clone());
         merge_profile(&sub, inner, profiles, out, chain)?;
         chain.pop();
@@ -130,13 +130,13 @@ fn merge_profile(name: &str, profile: &Value, profiles: &Mapping, out: &mut Valu
     Ok(())
 }
 
-/// The names in a body's `profile` field, which may be a string or a list of strings.
+/// Names in the `profile` field of a body. Its value is a string or a list of strings.
 fn listed_profiles(body: &Mapping) -> Result<Vec<String>> {
     Ok(match body.get("profile") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Sequence(items)) => items.iter().map(|v| v.as_str().map(str::to_owned).with_context(|| format!("profile names must be strings, not {v:?}"))).collect::<Result<_>>()?,
-        Some(other) => bail!("profile must be a name or a list of names, not {}", super::text::yaml_kind(other)),
+        Some(Value::Sequence(items)) => items.iter().map(|v| v.as_str().map(str::to_owned).with_context(|| format!("the profile list contains {}. Write each profile name as a string", super::text::yaml_kind(v)))).collect::<Result<_>>()?,
+        Some(other) => bail!("profile is {}. Write a profile name or a list of names", super::text::yaml_kind(other)),
     })
 }
 
@@ -152,7 +152,7 @@ pub fn stamp(name: &str, body: &Mapping) -> Result<Vec<(String, Mapping, BTreeMa
     let mut combos: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
     for (var, values) in &each {
         if values.is_empty() {
-            bail!("job {name:?}: each.{var} lists no values");
+            bail!("job {name:?}: each.{var} lists no values. Give it at least one value");
         }
         combos = combos.into_iter().flat_map(|c| values.iter().map(move |v| { let mut c = c.clone(); c.insert(var.clone(), v.clone()); c })).collect();
     }
@@ -164,7 +164,7 @@ pub fn stamp(name: &str, body: &Mapping) -> Result<Vec<(String, Mapping, BTreeMa
     }).collect())
 }
 
-/// The files an include entry refers to. An entry is a path, and its file name may contain wildcards. A relative entry is resolved against the folder of the including file.
+/// Find the files for an include entry. An entry is a path with optional wildcards in its file name. Relative entries are resolved against the folder of the including file.
 pub fn included_files(entry: &str, base: &Path) -> Result<Vec<PathBuf>> {
     let expanded = shellexpand::tilde(entry).into_owned();
     let path = if Path::new(&expanded).is_absolute() { PathBuf::from(&expanded) } else { base.join(&expanded) };
@@ -192,24 +192,24 @@ pub fn included_files(entry: &str, base: &Path) -> Result<Vec<PathBuf>> {
 
 /// Merge the vars, profiles, jobs, and ignore list of an included file into the main file. A name defined in both files is an error.
 pub fn merge_included(main: &mut super::text::FileText, other: super::text::FileText, main_path: &Path, other_path: &Path) -> Result<()> {
-    if other.state.is_some() || other.interval.is_some() || other.dashboard.is_some() || !other.include.is_empty() {
+    if other.state.is_some() || other.interval.is_some() || other.watch.is_some() || other.watch_delay.is_some() || other.read_only.is_some() || other.archive.is_some() || other.dashboard.is_some() || !other.include.is_empty() {
         bail!("included file {} may only set vars, profiles, jobs, and ignore", other_path.display());
     }
     for (k, v) in other.vars {
         if main.vars.contains_key(&k) {
-            bail!("variable {k:?} is defined in both {} and {}", main_path.display(), other_path.display());
+            bail!("variable {k:?} is defined in both {} and {}. Rename or remove one of them", main_path.display(), other_path.display());
         }
         main.vars.insert(k, v);
     }
     for (k, v) in other.profiles {
         if main.profiles.contains_key(&k) {
-            bail!("profile {} is defined in both {} and {}", k.as_str().unwrap_or("?"), main_path.display(), other_path.display());
+            bail!("profile {:?} is defined in both {} and {}. Rename or remove one of them", k.as_str().unwrap_or("?"), main_path.display(), other_path.display());
         }
         main.profiles.insert(k, v);
     }
     for (k, v) in other.jobs {
         if main.jobs.contains_key(&k) {
-            bail!("job {} is defined in both {} and {}", k.as_str().unwrap_or("?"), main_path.display(), other_path.display());
+            bail!("job {:?} is defined in both {} and {}. Rename or remove one of them", k.as_str().unwrap_or("?"), main_path.display(), other_path.display());
         }
         main.jobs.insert(k, v);
     }
@@ -217,7 +217,7 @@ pub fn merge_included(main: &mut super::text::FileText, other: super::text::File
     Ok(())
 }
 
-/// The keys of `body` that are not in `allowed`. Profiles are checked with this before any job merges them in.
+/// Keys of `body` missing from `allowed`. check_profiles calls this before any job merges the profiles in.
 pub fn unknown_fields(body: &Mapping, allowed: &[&str]) -> BTreeSet<String> {
     body.keys().filter_map(|k| k.as_str()).filter(|k| !allowed.contains(k)).map(str::to_owned).collect()
 }
@@ -238,7 +238,7 @@ mod tests {
     fn variables_expand_recursively_and_refuse_cycles_and_unknowns() {
         let sc = scope(&[("state", "/live"), ("logs", "${state}/logs"), ("job", "r")]);
         assert_eq!(expand_vars("${logs}/${job}.log", &sc).unwrap(), "/live/logs/r.log");
-        assert_eq!(expand_vars("~/x/{name}.md", &sc).unwrap(), "~/x/{name}.md", "path holes pass through");
+        assert_eq!(expand_vars("~/x/{name}.md", &sc).unwrap(), "~/x/{name}.md", "path variables pass through");
         assert!(expand_vars("${nope}", &sc).unwrap_err().to_string().contains("undefined variable"));
         let cyc = scope(&[("a", "${b}"), ("b", "${a}")]);
         assert!(expand_vars("${a}", &cyc).unwrap_err().to_string().contains("circular"));

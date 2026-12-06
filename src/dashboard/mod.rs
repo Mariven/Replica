@@ -1,6 +1,6 @@
-//! The dashboard, a small HTTP server on loopback for the status pages, `status.json`, history, blob downloads, and the control posts.
+//! Small HTTP server for the dashboard, listening on the loopback interface only. It serves the status page, `status.json`, job history, and downloads of archived files. It also handles the POST requests sent by the control buttons.
 //!
-//! If the engine is idle, a page shows its current state. While a cycle is running, the page shows the report from the end of the previous cycle and says so.
+//! When the engine is idle, pages read its current state. While a cycle runs, pages show the report saved at the end of the previous cycle and mark it as out of date.
 
 pub mod http;
 pub mod render;
@@ -33,7 +33,7 @@ pub enum Command {
     Pause,
     Resume,
     Stop,
-    /// Save a change to a read-only switch in the database. The dashboard has already set the shared flag.
+    /// Save a change to a read-only switch in the database. By then, the dashboard has already set the shared flag.
     ReadOnly { job: Option<String>, on: bool },
 }
 
@@ -54,16 +54,16 @@ pub struct Runtime {
     pub watched_roots: Mutex<Vec<PathBuf>>,
     /// Jobs with a change reported by the watcher. After the watch_delay period, the main loop empties this set and runs a cycle over those jobs ahead of schedule.
     pub dirty: Mutex<BTreeSet<String>>,
-    /// Intent rows found and cleared at startup. The dashboard shows them until the process exits.
+    /// Journal rows for interrupted plans, found and cleared at startup. They stay on the dashboard until the process exits.
     pub cleared_intents: Mutex<Vec<Intent>>,
-    /// The snapshot taken at the end of the last cycle. Pages show it while a cycle is running.
+    /// Snapshot taken at the end of the last cycle, for pages to show while a cycle is running.
     pub snapshot: Mutex<Option<Arc<Snapshot>>>,
     pub commands: Sender<Command>,
-    /// The exit status once STOP is set. It is 0 for a stop and 1 for a restart, and launchd starts replica again only after a nonzero exit.
+    /// Exit status to use once STOP is set: 0 for a stop and 1 for a restart. launchd starts replica again only after a nonzero exit.
     pub exit_code: std::sync::atomic::AtomicI32,
 }
 
-/// The engine state that a page shows, read at a single moment.
+/// Engine state read at a single moment, for a page to display.
 pub struct Snapshot {
     pub at: SystemTime,
     pub report: Report,
@@ -72,27 +72,27 @@ pub struct Snapshot {
     pub blob_stats: Result<(u64, u64), String>,
 }
 
-/// Read the report and the database and archive statistics from the engine.
+/// Read the engine's report along with its database and archive statistics.
 pub fn take_snapshot(eng: &Engine) -> Snapshot {
     Snapshot {
         at: SystemTime::now(),
         report: eng.report(),
         db_stats: eng.store.stats().map_err(|e| format!("{e:#}")),
-        intents: eng.store.stale_intents().map_err(|e| format!("{e:#}")),
+        intents: eng.store.unfinished_intents().map_err(|e| format!("{e:#}")),
         blob_stats: eng.store.archive_stats().map_err(|e| format!("{e:#}")),
     }
 }
 
-/// The shared state that request handlers use.
+/// Shared state for the request handlers.
 pub struct Dashboard {
     pub engine: Arc<Mutex<Engine>>,
-    /// The engine's read_only flags. They are shared so that a read_only request takes effect even while a cycle is running.
+    /// Read-only flags shared with the engine. A switch from the dashboard takes effect right away, even in the middle of a cycle.
     pub read_only: Arc<ReadOnlyFlags>,
     pub events: Arc<Mutex<VecDeque<Stamped>>>,
     pub rt: Arc<Runtime>,
     pub config: DashboardConfig,
     pub blobs: Blobs,
-    /// Check that the configuration still loads before a restart. If it fails to load, the dashboard refuses the restart and the daemon keeps running.
+    /// Check that the config still loads before a restart. If loading fails, the dashboard refuses the restart and replica keeps running with its current config.
     pub revalidate: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 
@@ -105,7 +105,7 @@ fn current_snapshot(ctx: &Dashboard) -> (Arc<Snapshot>, bool) {
             (snap, false)
         }
         Err(std::sync::TryLockError::WouldBlock) => {
-            // The main loop locks the engine and then the snapshot. To avoid a deadlock, this thread releases the snapshot lock before it waits for the engine.
+            // In the main loop, the lock order is engine first, then snapshot. This thread drops the snapshot lock before waiting on the engine, to avoid a deadlock.
             let published = ctx.rt.snapshot.lock().unwrap().clone();
             match published {
                 Some(snap) => (snap, true),
@@ -125,7 +125,7 @@ pub fn serve(ctx: Arc<Dashboard>) {
         let listener = match TcpListener::bind(("127.0.0.1", ctx.config.port)) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("dashboard: cannot bind 127.0.0.1:{}: {e}", ctx.config.port);
+                eprintln!("dashboard: failed to bind 127.0.0.1:{}: {e}", ctx.config.port);
                 return;
             }
         };
@@ -133,13 +133,13 @@ pub fn serve(ctx: Arc<Dashboard>) {
             let Ok(stream) = stream else { continue };
             let ctx = ctx.clone();
             if let Err(e) = std::thread::Builder::new().spawn(move || handle(stream, &ctx)) {
-                eprintln!("dashboard: cannot start a connection thread: {e}");
+                eprintln!("dashboard: failed to start a connection thread: {e}");
             }
         }
     });
 }
 
-/// A blob download, streamed from disk instead of buffered like other responses.
+/// Blob download to stream from disk. Other responses are built in memory.
 struct Blob {
     path: PathBuf,
     name: String,
@@ -157,7 +157,7 @@ fn handle(mut stream: TcpStream, ctx: &Dashboard) {
     }
 }
 
-/// Send a blob as a download. It is streamed because an archived revision can be as large as any synced file.
+/// Send a blob as a download, streaming it from disk. An archived version can be as large as any synced file.
 fn stream_blob(stream: &mut TcpStream, path: &Path, name: &str) {
     match fs::File::open(path).and_then(|f| f.metadata().map(|m| (f, m.len()))) {
         Ok((mut f, len)) => {
@@ -165,7 +165,7 @@ fn stream_blob(stream: &mut TcpStream, path: &Path, name: &str) {
             let _ = stream.write_all(head.as_bytes());
             let _ = std::io::copy(&mut f, stream);
         }
-        Err(e) => Response::text("404 Not Found", format!("not found: {e}")).write(stream),
+        Err(e) => Response::text("404 Not Found", format!("missing blob: {e}")).write(stream),
     }
 }
 
@@ -178,14 +178,14 @@ fn read_only_target(to: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Build the response to a request. A blob download comes back as `Err` so the caller can stream it.
+/// Build the response to a request. A blob download comes back as `Err`, for the caller to stream.
 fn route(req: &Request, ctx: &Dashboard) -> Result<Response, Blob> {
     let rt = &ctx.rt;
     let method = req.method.as_str();
     let path = req.path.as_str();
     if let Some(h) = req.header("host") {
         if !is_loopback_host(h) {
-            return Ok(Response::text("403 Forbidden", format!("refused: Host {h:?} is not loopback")));
+            return Ok(Response::text("403 Forbidden", format!("refused: Host {h:?} must be a loopback address")));
         }
     }
     let is_post_route = matches!(path, "/read-only" | "/pause" | "/resume" | "/sync" | "/restart" | "/stop");
@@ -204,7 +204,7 @@ fn route(req: &Request, ctx: &Dashboard) -> Result<Response, Blob> {
                 return Ok(Response::text("400 Bad Request", "read-only needs to=on or to=off"));
             };
             let word = if on { "on" } else { "off" };
-            // The shared flag changes at once, so a running cycle obeys it from its next job on. The main loop saves it to the database when it next holds the engine.
+            // Set the shared flag right away. A running cycle checks it before each job. Later, once the main loop holds the engine again, it saves the change to the database.
             let job = req.param("job");
             match &job {
                 Some(job) => {
@@ -234,7 +234,7 @@ fn route(req: &Request, ctx: &Dashboard) -> Result<Response, Blob> {
             Response::redirect_home()
         }
         ("POST", "/restart") => match (ctx.revalidate)() {
-            Err(e) => Response::html(render::notice_page("restart refused", &format!("Replica could not load the config at {}, so it keeps running with the config it started with. Fix the config and restart again. {e}", tilde(&rt.config_path)), false)),
+            Err(e) => Response::html(render::notice_page("restart refused", &format!("Replica failed to load the config at {}. It keeps running with the config it started with. Fix the config and restart again. {e}", tilde(&rt.config_path)), false)),
             Ok(()) => {
                 eprintln!("dashboard: restarting after the current file operation");
                 rt.exit_code.store(1, Ordering::SeqCst);
@@ -265,7 +265,7 @@ fn route(req: &Request, ctx: &Dashboard) -> Result<Response, Blob> {
             let name = req.param("as").unwrap_or_else(|| format!("{hex}.bin"));
             match ctx.blobs.path_for_hex(&hex) {
                 Ok(path) => return Err(Blob { path, name: name.replace(['"', '\r', '\n', '/', '\\'], "_") }),
-                Err(e) => Response::text("404 Not Found", format!("not found: {e}")),
+                Err(e) => Response::text("404 Not Found", format!("missing blob: {e}")),
             }
         }
         ("GET", "/style.css") => Response::new("200 OK", "text/css; charset=utf-8", render::CSS),
@@ -290,7 +290,7 @@ pub fn tilde(p: &Path) -> String {
     tilde_str(&p.display().to_string())
 }
 
-/// Display a path string with `$HOME` replaced by `~`. Only whole components match, so `/Users/home2` is left alone.
+/// Display a path string with `$HOME` replaced by `~`. Only whole path components match. For example, `/Users/home2` stays as it is.
 pub fn tilde_str(s: &str) -> String {
     match std::env::var("HOME") {
         Ok(h) if !h.is_empty() => match Path::new(s).strip_prefix(&h) {
@@ -334,7 +334,7 @@ pub fn fmt_dur(d: Duration) -> String {
     }
 }
 
-/// How long ago `t` was, or `now` for a future time.
+/// Format the time since `t`, as in `5m ago`, or `now` for a future time.
 pub fn fmt_ago(t: SystemTime) -> String {
     match SystemTime::now().duration_since(t) {
         Ok(d) => format!("{} ago", fmt_dur(d)),

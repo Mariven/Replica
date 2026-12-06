@@ -1,4 +1,4 @@
-//! Shell commands run by the daemon. Actions run in response to events, and transforms rewrite content on its way from one side to another. Each command can use `${name}` placeholders and has a timeout. Its output goes into the event that reports the run.
+//! Shell commands that replica runs. An action runs when an event happens. A transform rewrites a file's content on its way from one side to another. Each command can use `${name}` placeholders and has a timeout. Its output goes into the event that reports the run.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -10,17 +10,17 @@ use anyhow::{Context, Result, bail};
 
 use crate::event::Event;
 
-/// The time a command may run before it is killed, if the configuration gives no timeout.
+/// Time limit for a command when the config sets no timeout. Replica kills the command after this long.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A command as configured: its text with `${name}` placeholders and its timeout.
+/// Command as configured: its text with `${name}` placeholders, plus its timeout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
     pub text: String,
     pub timeout: Duration,
 }
 
-/// The result of a command run: its exit status, whether it timed out, and its output.
+/// Result of running a command: its exit status, a timeout flag, and its output.
 #[derive(Debug)]
 pub struct Outcome {
     pub status: Option<i32>,
@@ -35,7 +35,7 @@ impl Outcome {
         self.status == Some(0) && !self.timed_out
     }
 
-    /// A one-line description for an event: the exit status or the timeout, then the last line of output.
+    /// Single-line description for an event: the exit status or the timeout, then the last line of output.
     pub fn summary(&self) -> String {
         let how = if self.timed_out { "timed out".to_owned() } else { format!("exit {}", self.status.map(|s| s.to_string()).unwrap_or_else(|| "signal".into())) };
         let tail = self.output.trim();
@@ -69,7 +69,7 @@ pub fn expand(template: &str, vars: &BTreeMap<String, String>) -> String {
     out
 }
 
-/// Run a command through `sh -c` in `cwd`, with `env` added to its environment. The command is killed if it runs past its timeout.
+/// Run a command through `sh -c` in `cwd`, with `env` added to its environment. If the command runs past its timeout, it gets killed.
 pub fn run(shell: &Shell, cwd: &Path, env: &BTreeMap<String, String>) -> Result<Outcome> {
     let mut child = Command::new("sh")
         .arg("-c")
@@ -81,7 +81,7 @@ pub fn run(shell: &Shell, cwd: &Path, env: &BTreeMap<String, String>) -> Result<
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting `{}`", shell.text))?;
-    // Read both pipes on separate threads, so a command with a lot of output cannot fill a pipe and block while the loop below waits for it to exit.
+    // Drain both pipes on their own threads while the loop below waits for the exit. A command with a lot of output then keeps writing instead of blocking on a full pipe.
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
     let out = std::thread::spawn(move || { let mut s = String::new(); let _ = stdout.read_to_string(&mut s); s });
@@ -105,23 +105,23 @@ pub fn run(shell: &Shell, cwd: &Path, env: &BTreeMap<String, String>) -> Result<
     Ok(Outcome { status, timed_out, output })
 }
 
-/// The events a job can run an action on, named by the keys under `on`.
+/// Events that can start an action, named by the keys under `on`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trigger {
-    /// Once per cycle in which the job applied at least one operation.
+    /// Fires once per cycle in which the job applied at least one file operation.
     Changed,
-    /// Once per applied operation.
+    /// Fires each time replica applies the plan for a key with at least one file operation.
     Synced,
-    /// When a closed read_only holds a key's plan, and again if the plan changes.
+    /// Fires when read-only mode blocks the plan for a key, and again if the plan changes.
     Blocked,
-    /// When locations of a key are held because of a conflict or an unreadable file, and again if the reasons change.
+    /// Fires when a conflict or an unreadable file makes replica skip locations of a key, and again if the reasons change.
     Conflict,
-    /// When deciding or applying a key fails, and again if the error changes.
+    /// Fires when replica fails to decide or apply a key, or finds an interrupted plan. It fires again if the error changes.
     Error,
 }
 
 impl Trigger {
-    /// The trigger for a key under `on`, or None if the key is not a trigger name.
+    /// Look up the trigger for a key under `on`. Returns None for an unknown key.
     pub fn parse(word: &str) -> Option<Trigger> {
         match word {
             "changed" => Some(Trigger::Changed),
@@ -133,7 +133,7 @@ impl Trigger {
         }
     }
 
-    /// The trigger's key under `on`, which the command also gets as `REPLICA_EVENT`.
+    /// Key of the trigger under `on`. Commands also get it in `REPLICA_EVENT`.
     pub fn word(self) -> &'static str {
         match self {
             Trigger::Changed => "changed",
@@ -144,7 +144,7 @@ impl Trigger {
         }
     }
 
-    /// The trigger for an event, if any. No single event corresponds to `Changed`, so the engine fires it on its own once per cycle.
+    /// Find the trigger for an event, if it has one. `Changed` has no matching event. Instead, the engine fires it by itself once per cycle.
     pub fn of(event: &Event) -> Option<Trigger> {
         match event {
             Event::Synced { ops, .. } if *ops > 0 => Some(Trigger::Synced),
@@ -156,7 +156,7 @@ impl Trigger {
     }
 }
 
-/// A job's actions, from its `on` block.
+/// Actions of a job, from its `on` block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Actions {
     pub on: BTreeMap<Trigger, Shell>,
@@ -168,7 +168,7 @@ impl Actions {
         self.on.is_empty()
     }
 
-    /// Run the action for a trigger and return an event describing the run, or None if the trigger has no action. The variables fill the command's placeholders and also go into its environment as `REPLICA_<NAME>`.
+    /// Run the action for a trigger and return an event describing the run, or None if the trigger has no action. Values from `vars` fill the command's placeholders. They also go into its environment as `REPLICA_<NAME>`.
     pub fn fire(&self, trigger: Trigger, job: &str, vars: &BTreeMap<String, String>, cwd: &Path) -> Option<Event> {
         let shell = self.on.get(&trigger)?;
         let text = expand(&shell.text, vars);
@@ -182,7 +182,7 @@ impl Actions {
     }
 }
 
-/// Run a transform command on `input`, writing to `output`. The command gets the two paths as `${in}` and `${out}`, and as `REPLICA_IN` and `REPLICA_OUT`. The transform succeeds if the command exits zero before its timeout and the output file exists.
+/// Run a transform command that reads `input` and writes `output`. Both paths are available to the command as `${in}` and `${out}`, and in its environment as `REPLICA_IN` and `REPLICA_OUT`. To succeed, the command must exit zero before its timeout and leave the output file in place.
 pub fn transform(shell: &Shell, input: &Path, output: &Path, cwd: &Path) -> Result<()> {
     let vars: BTreeMap<String, String> = [("in".to_owned(), input.display().to_string()), ("out".to_owned(), output.display().to_string())].into_iter().collect();
     let text = expand(&shell.text, &vars);

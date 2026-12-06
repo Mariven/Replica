@@ -1,6 +1,6 @@
-//! The flow and resolver of a job. Flow statements are arrows between sides, each labeled with the kinds of change it carries. Resolver statements settle disagreements between sides.
+//! Flow and resolver settings of a job. Flow statements describe arrows between sides, with the kinds of change for each arrow. Resolver statements decide between sides with different content.
 //!
-//! Flow statements are separated by semicolons. Each one joins a side, or a set of sides in braces, to another by an arrow, and lists the kinds it carries in brackets:
+//! Semicolons separate flow statements. Each statement has a side or a braced set of sides, an arrow, another side or set, and an optional list of kinds in brackets:
 //!
 //! ```text
 //! source <-> dest [edit create]
@@ -9,39 +9,43 @@
 //! backup <- source
 //! ```
 //!
-//! An arrow without brackets carries `edit` and `create`, and `[all]` carries all three kinds. Arrows of the same kind chain together, so if a carries edits to b and b carries edits to c, then a carries edits to c.
+//! Without brackets, an arrow carries `edit` and `create`. With `[all]`, it carries all three kinds. Arrows chain together for each kind: when a carries edits to b and b carries edits to c, a also carries edits to c.
 //!
 //! Resolver statements pick a winner when two sides disagree:
 //!
 //! ```text
 //! a > b
-//! a mtime b
-//! size
+//! a newer b
+//! larger
 //! ```
 //!
-//! `a > b` prefers content from a over content from b, and `a < b` prefers b. `a mtime b` prefers the newer file, `a size b` the larger one, and `a name b` the one whose name sorts first.
-//! A bare property such as `size` applies to any pair of sides. Rules are tried in order, and if a property compares equal, the next rule is tried.
+//! - `a > b` prefers content from a over content from b. `a < b` prefers b.
+//! - `a newer b` prefers the newer file.
+//! - `a larger b` prefers the larger file.
+//! - `a name b` prefers the file with the alphabetically earlier name.
+//!
+//! Bare properties such as `larger` apply to all pairs of sides. Replica tries the rules in order. When a property compares equal, it moves on to the next rule.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use anyhow::{Result, bail};
 
-/// A kind of change an edge can carry: an edit, a creation, or a deletion.
+/// Kind of change carried by an edge: an edit, a creation, or a deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
-    /// New content for a location that has the file.
+    /// New content for an existing file at a location.
     Edit,
-    /// Content for a location that lacks the file, including a restore after the file was deleted there.
+    /// Content for a location without the file. Restoring a file after its deletion at that location also counts as a create.
     Create,
-    /// Deletion of the file at a location that has it.
+    /// Deletion of an existing file at a location.
     Delete,
 }
 
 impl Kind {
     pub const ALL: [Kind; 3] = [Kind::Edit, Kind::Create, Kind::Delete];
 
-    /// The keyword as written in brackets.
+    /// Keyword as written in brackets.
     pub fn word(self) -> &'static str {
         match self {
             Kind::Edit => "edit",
@@ -61,7 +65,7 @@ impl Kind {
     }
 }
 
-/// An edge from one side to another, with the kinds it carries.
+/// Directed edge from one side to another, with its kinds of change.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Edge {
     pub from: String,
@@ -69,7 +73,7 @@ pub struct Edge {
     pub kinds: BTreeSet<Kind>,
 }
 
-/// The flow graph, with the transitive closure of its edges for each kind.
+/// Flow graph of a job, with the transitive closure of its edges for each kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flow {
     edges: Vec<Edge>,
@@ -142,17 +146,17 @@ impl Flow {
         self.edges.is_empty()
     }
 
-    /// The edges, with repeated pairs of sides merged into a single edge.
+    /// Edges of the flow. Repeated pairs of sides merge into a single edge.
     pub fn edges(&self) -> &[Edge] {
         &self.edges
     }
 
-    /// The sides mentioned by any edge.
+    /// Sides mentioned by any edge.
     pub fn sides(&self) -> BTreeSet<&str> {
         self.edges.iter().flat_map(|e| [e.from.as_str(), e.to.as_str()]).collect()
     }
 
-    /// The closure for `kind`, mapping each side to the sides downstream of it. The explain command prints this.
+    /// Closure for `kind`, as a map from each side to the sides downstream of it. `replica explain` prints this map.
     pub fn closure(&self, kind: Kind) -> &BTreeMap<String, BTreeSet<String>> {
         self.reach.get(&kind).expect("closure is computed for each kind")
     }
@@ -169,7 +173,7 @@ impl Flow {
 }
 
 impl fmt::Display for Flow {
-    /// Render one statement per edge, with the kinds in brackets.
+    /// Render a statement for each edge, with its kinds in brackets.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let parts: Vec<String> = self.edges.iter().map(|e| {
             let kinds: Vec<&str> = e.kinds.iter().map(|k| k.word()).collect();
@@ -205,7 +209,7 @@ fn parse_kinds(toks: &[Tok], pos: &mut usize) -> std::result::Result<BTreeSet<Ki
             Some(Tok::EndBracket) => {
                 *pos += 1;
                 if kinds.is_empty() {
-                    return Err("empty [] carries nothing; list edit, create, delete or all".into());
+                    return Err("empty [] carries nothing. List edit, create, delete or all.".into());
                 }
                 return Ok(kinds);
             }
@@ -215,7 +219,7 @@ fn parse_kinds(toks: &[Tok], pos: &mut usize) -> std::result::Result<BTreeSet<Ki
     }
 }
 
-/// A property of a file compared by a resolver rule.
+/// Property of a file for a resolver rule to compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Property {
     /// Newer wins.
@@ -245,7 +249,7 @@ impl Property {
     }
 }
 
-/// A resolver rule.
+/// Rule from the resolver statements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rule {
     /// Content from `winner` beats content from `loser`.
@@ -310,14 +314,14 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
     Ok(rules)
 }
 
-/// The operator of a two-sided resolver statement.
+/// Operator of a two-sided resolver statement.
 #[derive(Clone, Copy)]
 enum RuleOp {
     Beats(bool),
     Compare(Property),
 }
 
-/// The sides mentioned by resolver rules.
+/// Sides mentioned by resolver rules.
 pub fn rule_sides(rules: &[Rule]) -> BTreeSet<&str> {
     rules.iter().flat_map(|r| match r {
         Rule::Beats { winner, loser } => vec![winner.as_str(), loser.as_str()],
@@ -326,7 +330,7 @@ pub fn rule_sides(rules: &[Rule]) -> BTreeSet<&str> {
     }).collect()
 }
 
-/// The flow and resolver of a job together.
+/// Flow and resolver rules of a job.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     pub flow: Flow,
@@ -339,14 +343,14 @@ impl Policy {
         Ok(Policy { flow: Flow::parse(flow)?, resolve: parse_rules(resolve)? })
     }
 
-    /// The policy as stable text. The job fingerprint is a hash of this text, so a policy change makes the engine decide each key again.
+    /// Policy as stable text. Replica hashes this text into the job fingerprint. When a policy change alters the fingerprint, the engine decides each key again.
     pub fn fingerprint_text(&self) -> String {
         let rules: Vec<String> = self.resolve.iter().map(|r| r.to_string()).collect();
         format!("{} ; resolve: {}", self.flow, rules.join("; "))
     }
 }
 
-/// Split text on semicolons, dropping blanks.
+/// Split text on semicolons and drop blank statements.
 fn statements(text: &str) -> impl Iterator<Item = &str> {
     text.split(';').map(str::trim).filter(|s| !s.is_empty())
 }
@@ -459,13 +463,13 @@ mod tests {
         assert!(!f.carries(Kind::Delete, "a", "b"));
         assert!(!f.carries(Kind::Edit, "b", "a") && !f.carries(Kind::Edit, "c", "a"));
         let chain = Flow::parse("a -> b [edit]; b -> c [edit]").unwrap();
-        assert!(chain.carries(Kind::Edit, "a", "c"), "carriage is transitive");
+        assert!(chain.carries(Kind::Edit, "a", "c"), "edges of the same kind chain together");
         let both = Flow::parse("x<->y[all]").unwrap();
         assert!(both.carries(Kind::Delete, "x", "y") && both.carries(Kind::Delete, "y", "x"));
         let rev = Flow::parse("x <- {y, z} [create, delete]").unwrap();
         assert!(rev.carries(Kind::Create, "y", "x") && rev.carries(Kind::Delete, "z", "x") && !rev.carries(Kind::Edit, "y", "x"));
         let cyc = Flow::parse("a -> b; b -> a").unwrap();
-        assert!(cyc.carries(Kind::Edit, "a", "a"), "a cycle lets a side carry to its own other locations");
+        assert!(cyc.carries(Kind::Edit, "a", "a"), "with a cycle, a side carries edits to its other locations");
         assert!(Flow::parse("").unwrap().is_empty());
         assert_eq!(Flow::parse("a -> b [edit]; a -> b [delete]").unwrap().edges().len(), 1, "repeated pairs merge their kinds");
         assert_eq!(Flow::parse("my-dir -> other_dir").unwrap().sides(), BTreeSet::from(["my-dir", "other_dir"]));

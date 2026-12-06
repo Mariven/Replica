@@ -1,13 +1,13 @@
-//! The executor, which carries out the assignment for a key by changing the files first and then committing the records.
+//! Executor for a key's assignment. It changes the files first and commits the records afterward.
 //!
-//! It works in the stages below. A failure in one stage stops the rest.
+//! Stages run in order. A failure stops the remaining stages.
 //! 1. Stage: copy the content of each write into the blob store.
 //! 2. Archive: save each file about to be overwritten or deleted.
-//! 3. Journal: write the intent row and place the markers.
+//! 3. Journal: write the journal row and place the markers.
 //! 4. Write: write and delete files through the disk.
 //! 5. Commit: replace the records in a single transaction.
 //!
-//! If a stage fails, the executor removes the markers and the intent row but leaves the records as they were. The next cycle then plans the key again from the last committed records.
+//! After a failed stage, the executor removes the markers and the journal row but leaves the records unchanged. On its next cycle, replica plans the key again from those last committed records.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -23,38 +23,38 @@ use crate::observe::{Recorded, Hash, Observation, Snapshot, hex};
 use crate::side::{Key, Location};
 use crate::store::Store;
 
-/// The job, key, locations, and observations that a plan applies to, plus the job's options.
+/// Job, key, locations, and observations for a plan, plus the job's options.
 pub struct Context<'a> {
     pub job: &'a str,
     pub key: &'a Key,
     pub locations: &'a [Location],
     pub situation: &'a Situation,
-    /// If true, each written file gets the mtime of the location its content came from.
+    /// When true, each written file gets the modification time of its source location.
     pub copy_times: bool,
     /// Transform commands keyed by (from side, to side). Each command rewrites content sent from the first side to the second.
     pub transforms: &'a BTreeMap<(String, String), Shell>,
-    /// The working directory for transform commands.
+    /// Working directory for transform commands.
     pub workdir: &'a Path,
 }
 
-/// The result of applying a plan.
+/// Result of applying a plan.
 #[derive(Debug, Default)]
 pub struct Applied {
     pub ops: Vec<Op>,
-    /// The paths that were written or deleted, for the actions that run afterward.
+    /// Paths written or deleted by the plan, passed to the actions that run afterward.
     pub paths: Vec<PathBuf>,
-    /// Problems that did not stop the plan, such as permission bits that could not be set.
+    /// Minor problems reported alongside a successful plan, such as permission bits that failed to apply.
     pub warnings: Vec<String>,
 }
 
-/// The executor, with the database, blob store, and disk it works through.
+/// Executor with handles to the database, the blob store, and the disk.
 pub struct Executor<'a> {
     pub store: &'a Store,
     pub blobs: &'a Blobs,
     pub disk: &'a dyn Disk,
 }
 
-/// The content for a write: the blob's hash and size, with the mtime and mode of the donor location.
+/// Content for a write: the blob's hash and size, plus the modification time and mode of the source location.
 struct Source {
     hash: Hash,
     size: u64,
@@ -62,7 +62,7 @@ struct Source {
     mode: Option<u32>,
 }
 
-/// The marker files placed for a plan. Dropping this value removes them, whether the plan succeeded or failed.
+/// Marker files placed for a plan. When the value is dropped, its destructor removes them, whether the plan succeeded or failed.
 struct Markers<'a> {
     disk: &'a dyn Disk,
     paths: Vec<PathBuf>,
@@ -77,7 +77,7 @@ impl Drop for Markers<'_> {
 }
 
 impl Executor<'_> {
-    /// Apply the assignment for a key, working out the writes and deletes from what was observed.
+    /// Apply the assignment for a key. `Assignment::ops` compares it with the observations to get the writes and deletes.
     pub fn apply(&self, ctx: &Context, assignment: &Assignment) -> Result<Applied> {
         let ops = assignment.ops(ctx.situation);
         let locations: BTreeMap<&str, &Location> = ctx.locations.iter().map(|r| (r.id(), r)).collect();
@@ -85,14 +85,14 @@ impl Executor<'_> {
         let location = |id: &str| locations.get(id).copied().with_context(|| format!("plan refers to unknown location {id:?}"));
         let slot = |id: &str| slots.get(id).copied().with_context(|| format!("plan refers to unknown location {id:?}"));
 
-        // Stage 1: put the content of each write in the blob store, reading it from a location observed with that hash unless the store already has it. If the edge has a transform, its output is staged as well and is what gets written.
+        // Stage 1: put the content of each write in the blob store. Content already in the store is reused. Other content is read from a location observed with that hash. For an edge with a transform, stage the transform's output as well and write that output in place of the original.
         let mut staged: BTreeSet<Hash> = BTreeSet::new();
         let mut sources: BTreeMap<String, Source> = BTreeMap::new();
         for op in &ops {
             let Op::Write { to, hash, from } = op else { continue };
             let donor = slot(from)?;
             let donor_path = location(from)?.locate(ctx.key)?;
-            let mtime = donor.observation.snapshot().map(|s| s.mtime).with_context(|| format!("replica {from:?} proposed content it does not hold"))?;
+            let mtime = donor.observation.snapshot().map(|s| s.mtime).with_context(|| format!("location {from:?} is the source of a write but has no file"))?;
             let mode = self.disk.stat(&donor_path).ok().flatten().map(|m| m.mode);
             let size = self.stage_hash(hash, from, &donor_path, &slots, &locations, ctx.key, &mut staged)?;
             let edge = (donor.side.clone(), slot(to)?.side.clone());
@@ -120,9 +120,9 @@ impl Executor<'_> {
             self.archive(ctx.job, ctx.key, id, &path, snap, reason)?;
         }
 
-        // Stage 3: write the intent row, then place a marker beside each file about to be created or deleted.
+        // Stage 3: write the journal row, then place a marker beside each file about to be created or deleted.
         if !ops.is_empty() {
-            self.store.write_intent(ctx.job, ctx.key, &describe_ops(&ops)).context("writing intent row")?;
+            self.store.write_intent(ctx.job, ctx.key, &describe_ops(&ops)).context("writing the journal row")?;
         }
         let mut markers = Markers { disk: self.disk, paths: Vec::new() };
         for op in &ops {
@@ -139,7 +139,7 @@ impl Executor<'_> {
             markers.paths.push(marker_path(&target));
         }
 
-        // Stage 4: write and delete. The outcomes start out as the observations, so stage 5 also commits the observed state of locations outside the plan.
+        // Stage 4: write and delete files. `outcomes` starts as a copy of the observations. Stage 5 then also commits the observed state of locations outside the plan.
         let mut outcomes: BTreeMap<&str, Recorded> = ctx.situation.slots.iter().map(|s| (s.id.as_str(), outcome_of(s))).collect();
         let mut applied = Applied::default();
         let executed: Result<()> = (|| {
@@ -149,7 +149,7 @@ impl Executor<'_> {
                         let target = slot(to)?;
                         let path = location(to)?.locate(ctx.key)?;
                         let src = &sources[to.as_str()];
-                        // A new file gets the source's permission bits. An overwrite keeps the bits already on the target, as cp does.
+                        // New files get the source's permission bits. An overwrite keeps the target's existing bits, as cp does.
                         let mode = match &target.observation {
                             Observation::Missing => src.mode,
                             _ => self.disk.stat(&path).ok().flatten().map(|m| m.mode).or(src.mode),
@@ -177,7 +177,7 @@ impl Executor<'_> {
             return Err(e);
         }
 
-        // Stage 5: in one transaction, commit the records, mark held locations unresolved, and remove the intent row.
+        // Stage 5: in a single transaction, commit the records, mark skipped locations unresolved, and remove the journal row.
         let held: BTreeMap<&str, &str> = assignment.skipped.iter().map(|(id, reason)| (id.as_str(), reason.as_str())).collect();
         let committed = self.store.transaction(|store| {
             for (id, recorded) in &outcomes {
@@ -194,7 +194,7 @@ impl Executor<'_> {
         drop(markers);
         self.sweep(&staged);
         if let Err(e) = committed {
-            // The files are already in place, so the error goes back to the caller with its cause. The intent row is removed as well, because an intent row found at startup is taken to mean a plan that never finished.
+            // Files are already in place at this point. Return the error with its cause after removing the journal row. At startup, replica treats any leftover journal row as an interrupted plan, while this plan did finish changing the files.
             let _ = self.store.clear_intent(ctx.job, ctx.key);
             return Err(e);
         }
@@ -202,7 +202,7 @@ impl Executor<'_> {
         Ok(applied)
     }
 
-    /// Put the content with this hash in the blob store and return its size. If the store already has it, nothing is read. Otherwise the donor location is read first, then any other location observed with the same hash.
+    /// Put the content with this hash in the blob store and return its size. Content already in the store needs no reading. Otherwise read the source location first, then any other location observed with the same hash.
     fn stage_hash(&self, hash: &Hash, from: &str, donor_path: &Path, slots: &BTreeMap<&str, &Slot>, locations: &BTreeMap<&str, &Location>, key: &Key, staged: &mut BTreeSet<Hash>) -> Result<u64> {
         if staged.contains(hash) || self.blobs.has(hash) {
             return Ok(self.disk.stat(donor_path).ok().flatten().map(|m| m.size).unwrap_or_else(|| slots.get(from).and_then(|s| s.observation.snapshot()).map(|s| s.size).unwrap_or(0)));
@@ -226,14 +226,14 @@ impl Executor<'_> {
                 staged.insert(got);
                 return Ok(size);
             }
-            // The file changed after it was observed. Another location may still have the expected content, so the next one is tried.
+            // File content changed after the cycle observed it. Try the next location, in case it still has the expected content.
             staged.insert(got);
             last_error = Some(anyhow::anyhow!("{} changed while the plan was being applied (expected {}, read {})", path.display(), hex(hash), hex(&got)));
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no location holds content {}", hex(hash))))
     }
 
-    /// Run a transform on a staged blob and stage its output, which becomes the content of the write.
+    /// Run a transform on a staged blob and stage the output as the content of the write.
     fn transform(&self, shell: &Shell, input: &Hash, workdir: &Path, staged: &mut BTreeSet<Hash>) -> Result<Source> {
         let output = self.blobs.dir.join(format!(".transform-{}-{}", std::process::id(), hex(input)));
         let result = transform(shell, &self.blobs.path(input), &output, workdir).and_then(|()| {
@@ -246,7 +246,7 @@ impl Executor<'_> {
         Ok(Source { hash, size, mtime: SystemTime::now(), mode: None })
     }
 
-    /// Copy a file about to be overwritten or deleted into the blob store and add an archive row for it. Old revisions are then evicted until the archive is under its cap.
+    /// Copy a file about to be overwritten or deleted into the blob store, and add an archive row for it. Then evict old revisions until the archive fits within `archive.max_size`.
     fn archive(&self, job: &str, key: &Key, id: &str, path: &Path, snap: &Snapshot, reason: &str) -> Result<()> {
         let mut reader = match self.disk.open(path) {
             Ok(r) => r,
@@ -265,13 +265,13 @@ impl Executor<'_> {
     fn place_marker(&self, target: &Path, job: &str, key: &Key, id: &str, op: &str) -> Result<()> {
         let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let text = format!(
-            "service:  location\npid:      {}\njob: {job}\nkey:      {key}\nlocation:  {id}\nop:       {op}\nstarted:  {started}\nnote:     this marker is removed when the operation commits. if you are reading it, the operation is still running or died partway.\n",
+            "service: replica\npid: {}\njob: {job}\nkey: {key}\nlocation: {id}\nop: {op}\nstarted: {started}\nnote: replica removes this marker when the operation commits. A marker left behind means the operation is still running or stopped partway.\n",
             std::process::id(),
         );
         self.disk.put(&marker_path(target), text.as_bytes()).with_context(|| format!("writing marker beside {}", target.display()))
     }
 
-    /// Remove the blobs staged for this plan, except those an archive row points to.
+    /// Remove the blobs staged for this plan. Blobs referenced by an archive row stay.
     fn sweep(&self, staged: &BTreeSet<Hash>) {
         for hash in staged {
             let _ = self.blobs.sweep(self.store, hash);
@@ -279,7 +279,10 @@ impl Executor<'_> {
     }
 }
 
-/// The recorded to commit for a location outside the plan: the observed snapshot if the file is present, a tombstone if a recorded file is missing, and otherwise the recorded it already has.
+/// Pick the record to commit for a location outside the plan.
+/// - A present file gets its observed snapshot.
+/// - A recorded file that is now missing gets a deletion record.
+/// - Otherwise the location keeps its current record.
 fn outcome_of(slot: &Slot) -> Recorded {
     match (&slot.recorded, &slot.observation) {
         (_, Observation::Present(s)) => Recorded::Snapshot(s.clone()),
@@ -298,7 +301,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    /// A test observation of a path: a snapshot if the file can be read, and Missing otherwise.
+    /// Observe a path for a test: a snapshot if the file is readable, Missing otherwise.
     fn observe(path: &Path) -> Observation {
         match fs::read(path) {
             Ok(bytes) => Observation::Present(Snapshot { mtime: fs::metadata(path).unwrap().modified().unwrap(), size: bytes.len() as u64, hash: *blake3::hash(&bytes).as_bytes() }),
@@ -306,7 +309,7 @@ mod tests {
         }
     }
 
-    /// A database and blob store in the temp dir, with locations a, b, and c in sibling folders.
+    /// Create a database and a blob store in the temp dir, plus locations a, b, and c in sibling folders.
     fn setup(tmp: &TempDir) -> (Store, Blobs, Vec<Location>) {
         let store = Store::open(&tmp.path().join("state.db")).unwrap();
         let blobs = Blobs { dir: tmp.path().join("blobs"), max_size: 1 << 20 };
@@ -314,7 +317,7 @@ mod tests {
         (store, blobs, locations)
     }
 
-    /// The situation of a key in job "r", pairing each location's recorded recorded with a fresh observation of its file.
+    /// Build the situation of a key in job "r" by pairing each location's record with a fresh observation of its file.
     fn situation(locations: &[Location], key: &Key, store: &Store) -> Situation {
         let records = store.records_for("r").unwrap();
         Situation { slots: locations.iter().map(|r| {
@@ -336,7 +339,7 @@ mod tests {
         fs::write(tmp.path().join("b/f.txt"), "from b").unwrap();
         fs::write(tmp.path().join("c/f.txt"), "old").unwrap();
         let sit = situation(&locations, &key, &store);
-        // b gets a's content while c gets b's old content. Writes refer to content by hash, so their order does not matter.
+        // b gets a's content while c gets b's old content. Writes refer to content by hash. Any order of the writes gives the same result.
         let policy = Policy::parse("a -> b [edit]; {a, b} -> c [edit]", "b > a").unwrap();
         let assignment = crate::decide::decide(&policy, &sit);
         let exec = Executor { store: &store, blobs: &blobs, disk: &Local };
@@ -345,17 +348,17 @@ mod tests {
         assert_eq!(applied.ops.len(), 2);
         assert_eq!(fs::read_to_string(tmp.path().join("b/f.txt")).unwrap(), "from a");
         assert_eq!(fs::read_to_string(tmp.path().join("c/f.txt")).unwrap(), "from b");
-        // The overwritten files are archived and the records hold the new hashes. The intent row and the markers are gone.
+        // Check the archive for both overwritten files and the records for the new hashes. Check also that the journal row is gone, along with the markers.
         let archived = store.archive_entries("r").unwrap();
         assert_eq!(archived.len(), 2);
-        assert!(store.stale_intents().unwrap().is_empty());
+        assert!(store.unfinished_intents().unwrap().is_empty());
         let records = store.records_for("r").unwrap();
         assert_eq!(records[&key.canonical()]["c"].snapshot().unwrap().hash, *blake3::hash(b"from b").as_bytes());
         assert!(fs::read_dir(tmp.path().join("b")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("replica")));
     }
 
     #[test]
-    fn deletes_leave_tombstones_and_missing_untouched_locations_leave_no_record() {
+    fn deletes_leave_deletion_records_and_missing_untouched_locations_leave_no_record() {
         let tmp = TempDir::new().unwrap();
         let (store, blobs, locations) = setup(&tmp);
         let key = Key::parse("path=f.txt");
@@ -374,9 +377,9 @@ mod tests {
         assert!(!tmp.path().join("b/f.txt").exists());
         let records = store.records_for("r").unwrap();
         let row = &records[&key.canonical()];
-        assert_eq!(row["a"], Recorded::Deleted, "a recorded snapshot found missing becomes a tombstone");
-        assert_eq!(row["b"], Recorded::Deleted, "a deleted file becomes a tombstone");
-        assert!(!row.contains_key("c"), "a location that never had the file keeps no record");
+        assert_eq!(row["a"], Recorded::Deleted, "a recorded file found missing gets a deletion record");
+        assert_eq!(row["b"], Recorded::Deleted, "a deleted file gets a deletion record");
+        assert!(!row.contains_key("c"), "a location without the file and without a record gets no record");
         assert_eq!(store.archive_entries("r").unwrap()[0].reason, "deleted");
     }
 
@@ -400,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_leaves_records_intent_and_markers_clean() {
+    fn a_failed_write_leaves_records_journal_and_markers_clean() {
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 {
             return;
@@ -421,7 +424,7 @@ mod tests {
         let err = exec.apply(&ctx, &assignment).unwrap_err().to_string();
         fs::set_permissions(tmp.path().join("b"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("creating temp file"), "{err}");
-        assert!(store.stale_intents().unwrap().is_empty());
+        assert!(store.unfinished_intents().unwrap().is_empty());
         assert!(store.records_for("r").unwrap().is_empty());
         assert_eq!(fs::read_to_string(tmp.path().join("b/f.txt")).unwrap(), "v1");
     }

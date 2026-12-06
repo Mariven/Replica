@@ -1,6 +1,13 @@
-//! The state database. It holds the recorded of each key at each location, the unresolved marks, the intent journal, the archive rows, the settings, the fingerprint of each job, and the pattern behind each location id.
+//! State database. It holds:
+//! - the record of each key at each location
+//! - unresolved marks
+//! - the journal of plans in progress
+//! - archive rows
+//! - settings
+//! - the fingerprint of each job
+//! - the pattern behind each location id
 //!
-//! SQLite runs in write-ahead mode, so the dashboard can read while the engine writes. The schema is at version 2. A database at any other version is refused, since its records cannot be carried over.
+//! SQLite runs in write-ahead mode. In that mode, the dashboard can read while the engine writes. Database tables follow schema version 3.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -15,7 +22,11 @@ use crate::side::Key;
 /// Schema version written to the `setting` table when a database is created.
 pub const SCHEMA_VERSION: u32 = 3;
 
-/// Statements that bring a version 2 database to version 3. Version 3 renames the tables and columns for relations, replicas, and gates to jobs, locations, and read-only flags.
+/// SQL for a database at schema version 2:
+/// - rename tables and columns to their current names
+/// - drop the `archive_rel_at_id` index (`open` creates `archive_job_at_id` afterward)
+/// - rename the `gate` settings to `read_only` settings
+/// - set the schema version to 3
 const UPGRADE_FROM_2: &str = "
     ALTER TABLE relation RENAME TO job;
     ALTER TABLE replica RENAME TO location;
@@ -33,15 +44,15 @@ const UPGRADE_FROM_2: &str = "
     UPDATE setting SET value = '3' WHERE key = 'schema_version';
 ";
 
-/// The records of a job, indexed by canonical key text and then by location id.
+/// Records of a job, indexed by canonical key text and then by location id.
 pub type RecordMap = BTreeMap<String, BTreeMap<String, Recorded>>;
 
-/// A connection to the state database.
+/// Connection to the state database.
 pub struct Store {
     conn: Connection,
 }
 
-/// A time as milliseconds since the Unix epoch, the form the database stores.
+/// Convert a time to milliseconds since the Unix epoch, for storage in the database.
 pub fn to_epoch_ms(t: SystemTime) -> i64 {
     t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
@@ -51,12 +62,12 @@ pub fn from_epoch_ms(ms: i64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
-/// The current time in epoch milliseconds, for the `seen` and `started` columns.
+/// Current time in epoch milliseconds, for the `seen` and `started` columns.
 fn now_ms() -> i64 {
     to_epoch_ms(SystemTime::now())
 }
 
-/// An archived revision as listed on the history page.
+/// Archived revision, as listed on the history page.
 pub struct ArchiveEntry {
     pub key: String,
     pub location: String,
@@ -67,16 +78,16 @@ pub struct ArchiveEntry {
     pub at: SystemTime,
 }
 
-/// The result of `note_location`: the location is new, its pattern is unchanged, or its pattern has moved.
+/// Result of `note_location`: a new location, an unchanged pattern, or a moved pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Noted {
     New,
     Same,
-    /// The pattern stored before the move.
+    /// Pattern stored before the move.
     Moved(String),
 }
 
-/// An intent row: the job and key of a plan in progress, with a description of the plan.
+/// Journal row for a plan in progress: the job, the key, and a description of the plan.
 pub struct Intent {
     pub job: String,
     pub key: Key,
@@ -84,7 +95,7 @@ pub struct Intent {
 }
 
 impl Store {
-    /// Open the database at `path`, creating the file, its parent directories, and the tables if needed. A database at a different schema version is refused.
+    /// Open the database at `path` and create the file, its parent directories, and the tables as needed. At schema version 2, run `UPGRADE_FROM_2` first. Other schema versions, apart from the current one, cause an error.
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -97,7 +108,7 @@ impl Store {
             if found == 2 {
                 conn.execute_batch(&format!("BEGIN IMMEDIATE; {UPGRADE_FROM_2} COMMIT;"))?;
             } else if found != SCHEMA_VERSION {
-                bail!("{} has schema version {found}, and this build reads version {SCHEMA_VERSION}. Point `state` at an empty folder to start over.", path.display());
+                bail!("{} uses schema version {found}. This build of replica reads schema version {SCHEMA_VERSION}. To start over, point `state` at an empty folder.", path.display());
             }
         }
         conn.execute_batch(
@@ -164,15 +175,15 @@ impl Store {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let outcome = f(self).and_then(|v| self.conn.execute_batch("COMMIT").map(|_| v).map_err(Into::into));
         if outcome.is_err() {
-            // A failed commit leaves the transaction open, so later statements must not join it.
+            // After a failed commit, the transaction is still open. Roll it back to keep later statements out of it.
             let _ = self.conn.execute_batch("ROLLBACK");
         }
         outcome
     }
 
-    // Settings are small persisted values, such as the schema version and the read_only flags.
+    // Settings hold small persisted values, such as the schema version and the read-only mode flags.
 
-    /// The stored value of a setting, or None if it was never set.
+    /// Stored value of a setting, or None for a setting with no stored value.
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn.prepare_cached("SELECT value FROM setting WHERE key=?1")?.query_row(params![key], |r| r.get(0)).optional()?)
     }
@@ -183,7 +194,7 @@ impl Store {
         Ok(())
     }
 
-    /// A setting read as a boolean, or None if it was never set.
+    /// Setting value as a boolean, or None for a setting with no stored value.
     pub fn flag(&self, key: &str) -> Result<Option<bool>> {
         Ok(self.setting(key)?.map(|v| v == "true"))
     }
@@ -195,7 +206,7 @@ impl Store {
 
     // Jobs and locations.
 
-    /// The stored policy fingerprint of a job.
+    /// Stored policy fingerprint of a job.
     pub fn fingerprint(&self, job: &str) -> Result<Option<String>> {
         Ok(self.conn.prepare_cached("SELECT fingerprint FROM job WHERE name=?1")?.query_row(params![job], |r| r.get(0)).optional()?)
     }
@@ -206,7 +217,7 @@ impl Store {
         Ok(())
     }
 
-    /// Store the pattern behind a location id and report how it compares with the pattern stored before.
+    /// Store the pattern behind a location id and report whether the location is new, unchanged, or moved.
     pub fn note_location(&self, job: &str, id: &str, path: &Path) -> Result<Noted> {
         let text = path.display().to_string();
         let previous: Option<String> = self.conn.prepare_cached("SELECT path FROM location WHERE job=?1 AND id=?2")?.query_row(params![job, id], |r| r.get(0)).optional()?;
@@ -219,7 +230,7 @@ impl Store {
         })
     }
 
-    /// True if a pattern has been stored for this location, so the location is not new to the job.
+    /// True if the database already holds a pattern for this location of the job.
     pub fn location_known(&self, job: &str, id: &str) -> Result<bool> {
         let n: i64 = self.conn.prepare_cached("SELECT COUNT(*) FROM location WHERE job=?1 AND id=?2")?.query_row(params![job, id], |r| r.get(0))?;
         Ok(n > 0)
@@ -242,7 +253,7 @@ impl Store {
 
     // Records.
 
-    /// All the records of a job, loaded in a single query.
+    /// Load all the records of a job in a single query.
     pub fn records_for(&self, job: &str) -> Result<RecordMap> {
         let mut stmt = self.conn.prepare_cached("SELECT key, location, present, mtime, size, hash FROM record WHERE job=?1")?;
         let rows = stmt.query_map(params![job], |r| {
@@ -269,7 +280,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Write the recorded of a key at a location. A `None` recorded removes the row.
+    /// Write the record of a key at a location. For `Recorded::None`, delete the row.
     pub fn commit_record(&self, job: &str, key: &Key, location: &str, recorded: &Recorded) -> Result<()> {
         let key = key.canonical();
         match recorded {
@@ -309,7 +320,7 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
-    /// Mark a key unresolved at a location, with the reason it is held.
+    /// Mark a key unresolved at a location, with the reason for skipping it.
     pub fn mark_unresolved(&self, job: &str, key: &Key, location: &str, reason: &str) -> Result<()> {
         self.conn.prepare_cached(
             "INSERT INTO unresolved (job, key, location, reason) VALUES (?1,?2,?3,?4) ON CONFLICT (job, key, location) DO UPDATE SET reason=?4",
@@ -323,7 +334,7 @@ impl Store {
         Ok(())
     }
 
-    // The intent journal.
+    // Journal of plans in progress, kept in the `intent` table.
 
     /// Record the plan for a key before the executor applies it.
     pub fn write_intent(&self, job: &str, key: &Key, detail: &str) -> Result<()> {
@@ -333,29 +344,29 @@ impl Store {
         Ok(())
     }
 
-    /// Remove the intent row of a key.
+    /// Remove the journal row of a key.
     pub fn clear_intent(&self, job: &str, key: &Key) -> Result<()> {
         self.conn.prepare_cached("DELETE FROM intent WHERE job=?1 AND key=?2")?.execute(params![job, key.canonical()])?;
         Ok(())
     }
 
-    /// Intent rows left behind by plans that did not finish, oldest first.
-    pub fn stale_intents(&self) -> Result<Vec<Intent>> {
+    /// Journal rows of interrupted plans, oldest first.
+    pub fn unfinished_intents(&self) -> Result<Vec<Intent>> {
         let mut stmt = self.conn.prepare("SELECT job, key, detail FROM intent ORDER BY started")?;
         let rows = stmt.query_map([], |r| Ok(Intent { job: r.get(0)?, key: Key::parse(&r.get::<_, String>(1)?), detail: r.get(2)? }))?;
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
-    /// Row counts of records and intents, for the dashboard.
+    /// Row counts of records and journal rows, for the dashboard.
     pub fn stats(&self) -> Result<(u64, u64)> {
         let records: i64 = self.conn.query_row("SELECT COUNT(*) FROM record", [], |r| r.get(0))?;
         let intents: i64 = self.conn.query_row("SELECT COUNT(*) FROM intent", [], |r| r.get(0))?;
         Ok((records as u64, intents as u64))
     }
 
-    // Archive rows. Each row records where an archived blob came from: the key, location, path, and reason. The bytes are in the blob store.
+    // Archive rows. Each row records the origin of an archived blob: the key, location, path, and reason. Blob contents stay in the blob store.
 
-    /// Insert an archive row and return its id, so the caller can exempt the row from eviction.
+    /// Insert an archive row and return its id. Callers pass the id to `Blobs::evict` to exempt the row.
     pub fn archive_insert(&self, job: &str, key: &Key, location: &str, path: &Path, hash: &Hash, size: u64, reason: &str) -> Result<i64> {
         self.conn.prepare_cached(
             "INSERT INTO archive (job, key, location, path, hash, size, reason, at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -369,18 +380,18 @@ impl Store {
         Ok(n as u64)
     }
 
-    /// The number of archive rows and the total size of their blobs, for the dashboard.
+    /// Number of archive rows and the total size of their blobs, for the dashboard.
     pub fn archive_stats(&self) -> Result<(u64, u64)> {
         let rows: i64 = self.conn.query_row("SELECT COUNT(*) FROM archive", [], |r| r.get(0))?;
         Ok((rows as u64, self.archive_unique_bytes()?))
     }
 
-    /// The job with the most archived bytes, with row `keep` left out of the count.
+    /// Job with the most archived bytes, leaving row `keep` out of the count.
     pub fn archive_largest_job(&self, keep: i64) -> Result<Option<String>> {
         Ok(self.conn.prepare_cached("SELECT job FROM archive WHERE id<>?1 GROUP BY job ORDER BY SUM(size) DESC LIMIT 1")?.query_row(params![keep], |r| r.get(0)).optional()?)
     }
 
-    /// The id and hash of the oldest archive row of a job, skipping row `keep`.
+    /// Id and hash of the oldest archive row of a job, skipping row `keep`.
     pub fn archive_oldest_row(&self, job: &str, keep: i64) -> Result<Option<(i64, Hash)>> {
         let row: Option<(i64, Vec<u8>)> = self.conn.prepare_cached("SELECT id, hash FROM archive WHERE job=?1 AND id<>?2 ORDER BY at ASC, id ASC LIMIT 1")?
             .query_row(params![job, keep], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -393,7 +404,7 @@ impl Store {
         Ok(())
     }
 
-    /// How many archive rows refer to a hash.
+    /// Number of archive rows referring to a hash.
     pub fn archive_refcount(&self, hash: &Hash) -> Result<u64> {
         let n: i64 = self.conn.prepare_cached("SELECT COUNT(*) FROM archive WHERE hash=?1")?.query_row(params![hash.to_vec()], |r| r.get(0))?;
         Ok(n as u64)
@@ -420,13 +431,13 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// A test snapshot with each byte of its hash set to `hash`.
+    /// Test snapshot with each byte of its hash set to `hash`.
     fn snap(hash: u8) -> Snapshot {
         Snapshot { mtime: from_epoch_ms(1_700_000_000_000), size: 3, hash: [hash; 32] }
     }
 
     #[test]
-    fn records_round_trip_through_each_basis() {
+    fn records_round_trip_for_each_recorded_variant() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(&tmp.path().join("state.db")).unwrap();
         let key = Key::parse("path=f.txt");
@@ -458,11 +469,11 @@ mod tests {
         assert_eq!(store.note_location("r", "dest", Path::new("/b")).unwrap(), Noted::Moved("/a".into()));
         let key = Key::parse("path=f.txt");
         store.write_intent("r", &key, "write dest").unwrap();
-        let stale = store.stale_intents().unwrap();
+        let stale = store.unfinished_intents().unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!((stale[0].job.as_str(), stale[0].key.clone(), stale[0].detail.as_str()), ("r", key.clone(), "write dest"));
         store.clear_intent("r", &key).unwrap();
-        assert!(store.stale_intents().unwrap().is_empty());
+        assert!(store.unfinished_intents().unwrap().is_empty());
         store.mark_unresolved("r", &key, "dest", "conflict").unwrap();
         assert_eq!(store.unresolved_for("r").unwrap(), BTreeSet::from([key.canonical()]));
         store.clear_unresolved("r", &key, "dest").unwrap();
@@ -479,13 +490,13 @@ mod tests {
         }
         let err = match Store::open(&path) {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("an old schema was accepted"),
+            Ok(_) => panic!("Store::open accepted an unknown schema version"),
         };
         assert!(err.contains("schema version 1") && err.contains("version 3"), "{err}");
     }
 
     #[test]
-    fn a_version_2_database_is_upgraded_in_place() {
+    fn a_schema_2_database_opens_at_the_current_version() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("state.db");
         {
@@ -515,7 +526,7 @@ mod tests {
         assert!(store.location_known("notes", "dest").unwrap());
         assert_eq!(store.records_for("notes").unwrap().len(), 1);
         drop(store);
-        // Opening the database a second time leaves it at version 3.
+        // Store::open succeeds again on the database at version 3.
         assert!(Store::open(&path).is_ok());
     }
 }

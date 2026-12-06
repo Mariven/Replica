@@ -1,11 +1,11 @@
-//! The database's record of a file, the file as a cycle finds it on disk, and the transition between the two.
+//! Types for a file's state: its database record from the last sync, its observation on disk during a cycle, and the transition between the two.
 
 use std::time::SystemTime;
 
-/// The BLAKE3 hash of a file's content.
+/// BLAKE3 hash of a file's content.
 pub type Hash = [u8; 32];
 
-/// The modification time, size, and content hash of a file at a single moment.
+/// Modification time, size, and content hash of a file at a single moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub mtime: SystemTime,
@@ -13,19 +13,19 @@ pub struct Snapshot {
     pub hash: Hash,
 }
 
-/// The database's record for a key at a location.
+/// Database record for a key at a location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recorded {
-    /// The daemon has no record of the key at this location.
+    /// Nothing is recorded for the key at this location yet.
     None,
-    /// The file is recorded as deleted here, because the daemon deleted it or found it missing after a sync.
+    /// Deletion record: replica deleted the file here, or found it missing after a sync.
     Deleted,
-    /// The file as it was after the last sync.
+    /// Snapshot of the file after the last sync.
     Snapshot(Snapshot),
 }
 
 impl Recorded {
-    /// The recorded snapshot, if there is one.
+    /// Return the recorded snapshot, if there is one.
     pub fn snapshot(&self) -> Option<&Snapshot> {
         match self {
             Recorded::Snapshot(s) => Some(s),
@@ -33,13 +33,13 @@ impl Recorded {
         }
     }
 
-    /// True if the daemon has a snapshot or a tombstone for this location.
+    /// True if the location has a snapshot or a deletion record.
     pub fn is_recorded(&self) -> bool {
         !matches!(self, Recorded::None)
     }
 }
 
-/// The state of a key's file at a location, as a cycle finds it on disk.
+/// State of a key's file at a location, as a cycle finds it on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observation {
     Present(Snapshot),
@@ -48,7 +48,7 @@ pub enum Observation {
 }
 
 impl Observation {
-    /// The observed snapshot, if the file is present.
+    /// Return the observed snapshot if the file is present.
     pub fn snapshot(&self) -> Option<&Snapshot> {
         match self {
             Observation::Present(s) => Some(s),
@@ -56,26 +56,26 @@ impl Observation {
         }
     }
 
-    /// The observed content hash, if the file is present.
+    /// Return the observed content hash if the file is present.
     pub fn hash(&self) -> Option<Hash> {
         self.snapshot().map(|s| s.hash)
     }
 }
 
-/// How the file at a location changed between its recorded and this cycle's observation.
+/// Kind of change between a location's record and this cycle's observation of its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transition {
     Unchanged,
     Edited,
-    /// The file is present but has no record. If another location of the key has a record, this one conforms to its peers. Otherwise it proposes its own content.
+    /// File present with no record. If another location of the key has a record, this location takes its content from the others. Otherwise it proposes its own content.
     Appeared,
-    /// The file is present where a tombstone is recorded. It counts as an edit, since the file was deleted here and then put back.
+    /// File present at a location recorded as deleted. It counts as an edit, since someone deleted the file here and then put it back.
     Recreated,
     Disappeared,
     Unreadable,
 }
 
-/// The transition from a recorded recorded to what the cycle observed.
+/// Compare a record with what the cycle observed and return the transition.
 pub fn classify(recorded: &Recorded, observation: &Observation) -> Transition {
     match (recorded, observation) {
         (_, Observation::Unreadable(_)) => Transition::Unreadable,
@@ -88,17 +88,17 @@ pub fn classify(recorded: &Recorded, observation: &Observation) -> Transition {
     }
 }
 
-/// The first four bytes of a hash in hex, for logs and the dashboard.
+/// Format the first four bytes of a hash as hex, for logs and the dashboard.
 pub fn short_hash(hash: &Hash) -> String {
     hash[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The full hash in hex, which is also the name of its file in the blob store.
+/// Format the whole hash as hex. Blob files in the store use this text as their names.
 pub fn hex(hash: &Hash) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Parse a 64-character hex string into a hash, or return None if the text is not one.
+/// Parse a 64-character hex string into a hash. Other text gives None.
 pub fn from_hex(text: &str) -> Option<Hash> {
     if text.len() != 64 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -119,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_covers_each_basis_and_observation_pair() {
+    fn classify_covers_each_record_and_observation_pair() {
         assert_eq!(classify(&Recorded::None, &Observation::Missing), Transition::Unchanged);
         assert_eq!(classify(&Recorded::None, &Observation::Present(snap(1))), Transition::Appeared);
         assert_eq!(classify(&Recorded::Deleted, &Observation::Missing), Transition::Unchanged);
@@ -127,7 +127,7 @@ mod tests {
         assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Missing), Transition::Disappeared);
         assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Present(snap(1))), Transition::Unchanged);
         assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Present(snap(2))), Transition::Edited);
-        // A file that cannot be read is Unreadable whatever its recorded.
+        // Unreadable files classify as Unreadable regardless of the record.
         assert_eq!(classify(&Recorded::None, &Observation::Unreadable("denied".into())), Transition::Unreadable);
         assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Unreadable("denied".into())), Transition::Unreadable);
     }

@@ -1,4 +1,4 @@
-//! Load the configuration. The loader parses the YAML and merges in the included files. For each job it then merges in the profiles, expands variables, checks the result, and builds the job for the engine.
+//! Configuration loading. After parsing the YAML, `load` merges in the included files. Then, for each job, it merges in the profiles, expands the variables, checks the result, and builds the job for the engine.
 //!
 //! ```yaml
 //! state: ~/scripts/replica/live
@@ -19,7 +19,7 @@
 //!         flow: "source -> dest [edit create]"
 //! ```
 //!
-//! Path variables in plain braces, such as `{project}`, belong to patterns. Configuration variables are written `${name}` and are expanded before any pattern is parsed, so the two kinds stay apart.
+//! Path variables in plain braces, such as `{project}`, are part of a pattern. Configuration variables carry a dollar sign, as in `${name}`. Replica expands them before it parses any pattern.
 
 pub mod merge;
 pub mod text;
@@ -38,13 +38,13 @@ use crate::pattern::{Constraint, Pattern};
 use crate::side::{LabeledPattern, Side, compile_ignore, validate_vars};
 use text::{CommandText, DashboardText, FileText, JobText, yaml_kind};
 
-/// The archive cap used when the file sets none.
+/// Default for `archive.max_size`, used when the config leaves it out.
 const DEFAULT_ARCHIVE_MAX_SIZE: &str = "100MB";
 
-/// The top-level settings of the file, with defaults filled in.
+/// Top-level settings from the config file, with defaults filled in.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The state folder, which holds the database, the blob store, and the logs. It is None if the file leaves it out, which is fine for `check` and `explain`.
+    /// State folder for the database, the blob store, and the logs. It is None when the config leaves it out. `check` and `explain` work without it.
     pub state: Option<PathBuf>,
     pub interval: Duration,
     pub watch: bool,
@@ -64,26 +64,26 @@ pub struct DashboardConfig {
 }
 
 impl Settings {
-    /// The database path, inside the state folder.
+    /// Path of the database inside the state folder.
     pub fn db_path(&self) -> Option<PathBuf> {
         self.state.as_ref().map(|s| s.join("state.db"))
     }
 
-    /// The blob store folder, inside the state folder.
+    /// Folder of the blob store inside the state folder.
     pub fn blob_dir(&self) -> Option<PathBuf> {
         self.state.as_ref().map(|s| s.join("blobs"))
     }
 }
 
-/// A loaded configuration: the settings and the built jobs.
+/// Result of loading a config: its settings and the jobs built from it.
 pub struct Loaded {
     pub settings: Settings,
     pub jobs: Vec<Job>,
-    /// The profiles and expanded variables of each job, kept for `explain` to show.
+    /// Profiles and expanded variables of each job, by job name. `explain` prints them.
     pub origin: BTreeMap<String, Origin>,
 }
 
-/// The profiles a job lists by name, and the variables `explain` shows for it, with their expanded values.
+/// Sources of a job's settings: the profiles it lists, plus its variables with their expanded values. `explain` prints these.
 #[derive(Clone, Debug, Default)]
 pub struct Origin {
     pub profiles: Vec<String>,
@@ -103,14 +103,14 @@ pub fn absolute_path(s: &str, what: &str) -> Result<PathBuf> {
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u64 = num.parse().with_context(|| format!("bad duration {s:?}"))?;
+    let n: u64 = num.parse().ok().with_context(|| format!("duration {s:?} must be a whole number with an optional unit of ms, s, m, or h, as in \"30s\""))?;
     let secs = |mult: u64| n.checked_mul(mult).map(Duration::from_secs).with_context(|| format!("duration {s:?} is too large"));
     let d = match unit.trim() {
         "ms" => Duration::from_millis(n),
         "s" | "" => secs(1)?,
         "m" => secs(60)?,
         "h" => secs(3600)?,
-        _ => bail!("bad duration unit {unit:?} in {s:?} (use ms, s, m or h)"),
+        _ => bail!("duration {s:?} has an unknown unit {unit:?}. Use ms, s, m, or h"),
     };
     if d.is_zero() {
         bail!("duration {s:?} must be greater than zero");
@@ -123,14 +123,14 @@ pub fn parse_size(s: &str) -> Result<u64> {
     let s = s.trim();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
-    let n: f64 = num.parse().with_context(|| format!("bad size {s:?}"))?;
+    let n: f64 = num.parse().ok().with_context(|| format!("size {s:?} must be a number with an optional unit, as in \"100MB\" or \"1.5G\""))?;
     let mult: u64 = match unit.trim().to_ascii_uppercase().as_str() {
         "" | "B" => 1,
         "KB" | "K" => 1 << 10,
         "MB" | "M" => 1 << 20,
         "GB" | "G" => 1 << 30,
         "TB" | "T" => 1 << 40,
-        other => bail!("bad size unit {other:?} in {s:?}"),
+        _ => bail!("size {s:?} has an unknown unit {:?}. Use B, KB, MB, GB, or TB", unit.trim()),
     };
     Ok((n * mult as f64) as u64)
 }
@@ -140,7 +140,7 @@ fn parse_file(yaml: &str, what: &Path) -> Result<FileText> {
     if yaml.trim().is_empty() {
         return Ok(FileText::default());
     }
-    // Serde reports the field path and position of a type error only when it reads the YAML straight into the struct, but it ignores merge keys when it does that. A file that uses `<<` is read into a Value first so its merge keys can be applied.
+    // Serde reports the field path and position of a type error only when it reads the YAML straight into the struct. In that mode it ignores merge keys. For a file with `<<`, the text goes into a Value first, where `apply_merge` can resolve the merge keys.
     if !yaml.contains("<<") {
         return serde_norway::from_str(yaml).with_context(|| format!("parsing {}", what.display()));
     }
@@ -155,7 +155,7 @@ pub fn load_file(path: &Path) -> Result<Loaded> {
     load(&yaml, path)
 }
 
-/// Load configuration text read from `path`. Includes are resolved relative to its folder, and errors name it.
+/// Load configuration text read from `path`. Relative includes are resolved against the folder of `path`. Error messages give `path` as the file at fault.
 pub fn load(yaml: &str, path: &Path) -> Result<Loaded> {
     let mut file = parse_file(yaml, path)?;
     let base = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
@@ -185,43 +185,43 @@ pub fn load(yaml: &str, path: &Path) -> Result<Loaded> {
     let mut jobs = Vec::new();
     let mut origin = BTreeMap::new();
     for (key, value) in &file.jobs {
-        let name = key.as_str().with_context(|| format!("job names must be strings, not {}", yaml_kind(key)))?;
-        let Value::Mapping(body) = value else { bail!("job {name:?} must be a mapping") };
+        let name = key.as_str().with_context(|| format!("a job name is {}. Write job names as strings", yaml_kind(key)))?;
+        let Value::Mapping(body) = value else { bail!("job {name:?} must be a mapping of job fields, such as sides and flow") };
         for (copy_name, copy_body, each_vars) in merge::stamp(name, body)? {
             if jobs.iter().any(|r: &Job| r.name == copy_name) {
                 bail!("job {copy_name:?} is defined twice");
             }
-            let (job, prov) = build_job(&copy_name, &copy_body, &file.profiles, &scope, &each_vars, &settings).with_context(|| format!("job {copy_name:?}"))?;
-            origin.insert(copy_name, prov);
+            let (job, origin_of) = build_job(&copy_name, &copy_body, &file.profiles, &scope, &each_vars, &settings).with_context(|| format!("job {copy_name:?}"))?;
+            origin.insert(copy_name, origin_of);
             jobs.push(job);
         }
     }
     Ok(Loaded { settings, jobs, origin })
 }
 
-/// Fail if a profile has an unknown field. The check runs before any job is built, so a typo is reported against the profile instead of against the first job that uses it.
+/// Fail if a profile has an unknown field. Profiles get this check before any job is built. A typo in a profile is then reported against the profile itself, instead of against the first job that uses it.
 fn check_profiles(profiles: &Mapping) -> Result<()> {
     for (k, v) in profiles {
-        let name = k.as_str().with_context(|| format!("profile names must be strings, not {}", yaml_kind(k)))?;
+        let name = k.as_str().with_context(|| format!("a profile name is {}. Write profile names as strings", yaml_kind(k)))?;
         let Value::Mapping(body) = v else { bail!("profile {name:?} must be a mapping of job fields") };
-        let unknown = merge::unknown_fields(body, &text::RELATION_FIELDS);
+        let unknown = merge::unknown_fields(body, &text::JOB_FIELDS);
         if let Some(field) = unknown.iter().next() {
-            bail!("profile {name:?}: unknown field {field:?} (jobs accept {})", text::RELATION_FIELDS.join(", "));
+            bail!("profile {name:?}: unknown field {field:?} (jobs accept {})", text::JOB_FIELDS.join(", "));
         }
     }
     Ok(())
 }
 
-/// Merge a job's profiles into its body, expand its variables, then check and build the job. The profiles and variables are returned as well, for `explain`.
+/// Merge a job's profiles into its body, expand its variables, then check and build the job. For `explain`, return the job's profiles and variables as well.
 fn build_job(name: &str, body: &Mapping, profiles: &Mapping, scope: &BTreeMap<String, String>, each: &BTreeMap<String, String>, settings: &Settings) -> Result<(Job, Origin)> {
     let assembled = merge::assemble(body, profiles)?;
-    // A job's own `vars` come from the assembled body, so a profile can supply them. Their values may refer to variables from the outer scope.
+    // Read the job's own `vars` from the assembled body, where a profile may have supplied them. Their values may refer to variables from the outer scope.
     let mut vars = scope.clone();
     vars.insert("job".into(), name.to_owned());
     vars.extend(each.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(Value::Mapping(own)) = assembled.get("vars") {
         for (k, v) in own {
-            let (Some(k), Some(v)) = (k.as_str(), v.as_str()) else { bail!("vars must map names to strings") };
+            let (Some(k), Some(v)) = (k.as_str(), v.as_str()) else { bail!("vars must map each name to a string value, as in `projects: ~/Projects`") };
             vars.insert(k.to_owned(), v.to_owned());
         }
     }
@@ -243,38 +243,38 @@ fn build_job(name: &str, body: &Mapping, profiles: &Mapping, scope: &BTreeMap<St
             shown.insert(k.clone(), merge::expand_vars(v, &vars)?);
         }
     }
-    let prov = Origin { profiles: profiles_used, vars: shown };
-    Ok((job, prov))
+    let origin_of = Origin { profiles: profiles_used, vars: shown };
+    Ok((job, origin_of))
 }
 
 /// Build the sides of a job from its `sides` mapping. Each entry is a pattern, a list of patterns, or a map from labels to patterns.
 fn build_sides(sides: &Mapping) -> Result<Vec<Side>> {
     let mut out = Vec::new();
     for (k, v) in sides {
-        let side = k.as_str().with_context(|| format!("side names must be strings, not {}", yaml_kind(k)))?;
+        let side = k.as_str().with_context(|| format!("a side name is {}. Write side names as strings", yaml_kind(k)))?;
         let parse = |s: &str| Pattern::parse(s).with_context(|| format!("side {side:?}"));
         let patterns = match v {
             Value::String(s) => vec![LabeledPattern { label: None, pattern: parse(s)? }],
             Value::Sequence(items) => {
                 if items.is_empty() {
-                    bail!("side {side:?} lists no patterns");
+                    bail!("side {side:?} lists no patterns. Give it at least one folder or file");
                 }
                 items.iter().map(|item| {
-                    let s = item.as_str().with_context(|| format!("side {side:?}: patterns must be strings, not {}", yaml_kind(item)))?;
+                    let s = item.as_str().with_context(|| format!("side {side:?}: a pattern in the list is {}. Write each pattern as a string", yaml_kind(item)))?;
                     Ok(LabeledPattern { label: Some(s.trim().to_owned()), pattern: parse(s)? })
                 }).collect::<Result<Vec<_>>>()?
             }
             Value::Mapping(m) => {
                 if m.is_empty() {
-                    bail!("side {side:?} lists no patterns");
+                    bail!("side {side:?} lists no patterns. Give it at least one folder or file");
                 }
                 m.iter().map(|(label, item)| {
                     let label = label.as_str().with_context(|| format!("side {side:?}: location names must be strings"))?;
-                    let s = item.as_str().with_context(|| format!("side {side:?}: location {label:?} must be a string, not {}", yaml_kind(item)))?;
+                    let s = item.as_str().with_context(|| format!("side {side:?}: location {label:?} is {}. Write its pattern as a string", yaml_kind(item)))?;
                     Ok(LabeledPattern { label: Some(label.to_owned()), pattern: parse(s)? })
                 }).collect::<Result<Vec<_>>>()?
             }
-            other => bail!("side {side:?} must be a pattern, a list of patterns, or a map of names to patterns, not {}", yaml_kind(other)),
+            other => bail!("side {side:?} is {}. Write a pattern, a list of patterns, or a map of names to patterns", yaml_kind(other)),
         };
         let mut seen = BTreeSet::new();
         for loc in &patterns {
@@ -285,7 +285,7 @@ fn build_sides(sides: &Mapping) -> Result<Vec<Side>> {
         out.push(Side { name: side.to_owned(), patterns });
     }
     if out.len() < 2 {
-        bail!("declares {} side(s); at least two are needed to relate anything", out.len());
+        bail!("a job needs at least two sides, such as source and dest, but this one has {}", crate::dashboard::plural(out.len(), "side"));
     }
     Ok(out)
 }
@@ -296,7 +296,7 @@ fn apply_where(sides: &mut [Side], where_: &BTreeMap<String, Value>) -> Result<(
         let texts: Vec<String> = match spec {
             Value::String(s) => vec![s.clone()],
             Value::Sequence(items) => items.iter().map(|v| v.as_str().map(str::to_owned).with_context(|| format!("where.{var}: constraints must be strings"))).collect::<Result<_>>()?,
-            other => bail!("where.{var} must be a glob, a ~regex~, or a list of them, not {}", yaml_kind(other)),
+            other => bail!("where.{var} is {}. Write a glob, a ~regex~, or a list of them", yaml_kind(other)),
         };
         let mut applied = false;
         for text in texts {
@@ -317,17 +317,17 @@ fn apply_where(sides: &mut [Side], where_: &BTreeMap<String, Value>) -> Result<(
     Ok(())
 }
 
-/// Split the variables into identity and fan-out sets. A variable on all sides is an identity variable. A variable on only some sides has to be listed under `split`. Anything else is an error, and the message suggests a fix.
+/// Sort the job's variables into identity variables and split variables. A variable on all sides is part of the file identity. A variable on some of the sides must be listed under `split`. Any other case is an error with a suggested fix.
 fn classify(sides: &[Side], declared: &[String]) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
     let per_side: Vec<(&str, BTreeSet<String>)> = sides.iter().map(|s| (s.name.as_str(), s.var_names())).collect();
     let all: BTreeSet<String> = per_side.iter().flat_map(|(_, v)| v.iter().cloned()).collect();
     let split: BTreeSet<String> = declared.iter().cloned().collect();
     for f in &split {
         if !all.contains(f) {
-            bail!("split lists {{{f}}}, but no side has that variable");
+            bail!("split lists {{{f}}}, but no side has that variable. Remove it from split, or add it to a side pattern");
         }
         if per_side.iter().all(|(_, v)| v.contains(f)) {
-            bail!("split lists {{{f}}}, but it appears on every side, which makes it part of the file identity; remove it from split, or use each to stamp out one job per value");
+            bail!("split lists {{{f}}}, but it appears on every side. A variable on all sides is part of the file identity. Remove it from split, or list its values under each to get a separate job per value");
         }
     }
     let mut identity = BTreeSet::new();
@@ -362,7 +362,7 @@ fn shell_of(cmd: &CommandText, what: &str) -> Result<Shell> {
         None => DEFAULT_TIMEOUT,
     };
     if cmd.run.trim().is_empty() {
-        bail!("{what}: the command is empty");
+        bail!("{what}: the command is empty. Give a shell command to run");
     }
     Ok(Shell { text: cmd.run.clone(), timeout })
 }
@@ -374,7 +374,7 @@ fn assemble_job(name: &str, text: JobText, settings: &Settings) -> Result<Job> {
     let (identity, split) = classify(&sides, &text.split)?;
     let policy = Policy::parse(&text.flow, &text.resolve).context("flow")?;
     if policy.flow.is_empty() {
-        bail!("flow carries nothing, so nothing would sync; write at least one edge such as \"source <-> dest\"");
+        bail!("flow carries nothing between the sides. Write at least one edge, such as \"source <-> dest\"");
     }
     let declared: BTreeSet<&str> = sides.iter().map(|s| s.name.as_str()).collect();
     for side in policy.flow.sides().iter().chain(rule_sides(&policy.resolve).iter()) {
@@ -392,7 +392,7 @@ fn assemble_job(name: &str, text: JobText, settings: &Settings) -> Result<Job> {
             }
         }
         if Kind::ALL.iter().any(|k| policy.flow.has_outgoing(*k, to)) {
-            bail!("transform {edge:?}: side {to:?} receives transformed content, so it may have no outgoing edges in flow");
+            bail!("transform {edge:?}: side {to:?} receives transformed content and must have no outgoing edges in flow. Remove the flow edges that start at {to:?}");
         }
         transforms.insert((from.to_owned(), to.to_owned()), shell_of(cmd, &format!("transform {edge:?}"))?);
     }
@@ -422,7 +422,7 @@ fn assemble_job(name: &str, text: JobText, settings: &Settings) -> Result<Job> {
     })
 }
 
-/// The paths the daemon writes to: the state folder and each job's log file. A side root may not contain one of these or lie inside one.
+/// Paths replica writes to: the state folder and the log file of each job. A side's root may neither contain one of these paths nor lie inside one.
 pub fn reserved_paths(settings: &Settings, jobs: &[Job]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = settings.state.iter().cloned().collect();
     out.extend(jobs.iter().filter_map(|r| r.log.clone()));
@@ -487,9 +487,9 @@ mod tests {
         assert_eq!(r.sides[1].patterns[0].pattern.text(), "/p/beta/docs/{path...}");
         assert_eq!(r.log.as_deref(), Some(Path::new("/live/logs/rules-beta.log")));
         assert!(r.policy.flow.carries(Kind::Delete, "source", "dest"));
-        let prov = &loaded.origin["rules-beta"];
-        assert_eq!(prov.profiles, vec!["mirror"]);
-        assert_eq!(prov.vars["extra"], "beta-x");
+        let origin_of = &loaded.origin["rules-beta"];
+        assert_eq!(origin_of.profiles, vec!["mirror"]);
+        assert_eq!(origin_of.vars["extra"], "beta-x");
     }
 
     #[test]
@@ -523,7 +523,7 @@ mod tests {
         let ok = load_text("jobs:\n  r:\n    sides: { source: /rules/main.md, dest: \"/p/{project}/docs/main.md\" }\n    split: [project]\n    flow: \"source -> dest\"\n").unwrap();
         assert!(ok.jobs[0].identity.is_empty());
         assert_eq!(ok.jobs[0].split, BTreeSet::from(["project".to_string()]));
-        // A file pattern on one side and a folder pattern on the other gets the trailing-slash hint.
+        // With a file pattern on one side and a folder pattern on the other, the error includes the trailing-slash hint.
         let err = load_err("jobs:\n  r:\n    sides: { source: /a, dest: /b/ }\n    flow: \"source <-> dest\"\n");
         assert!(err.contains("trailing slash"), "{err}");
         let err = load_err("jobs:\n  r:\n    sides: { source: /a/, dest: /b/ }\n    split: [zzz]\n    flow: \"source <-> dest\"\n");

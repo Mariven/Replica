@@ -1,8 +1,16 @@
 //! Path patterns: absolute paths with variables in braces, such as `~/.claude/skills/{name}/SKILL.md` or `~/Projects/{project}/docs/{path...: **/*.md}`.
 //!
-//! A pattern is split into segments when it is parsed. To match a path, each variable's value is read out of the path and checked against its constraints. To substitute a binding, the values are written back into the pattern to give a path.
-//! When a path matches, substituting its binding gives back the same path. This works because a pattern has at most one multi-segment variable, each segment has at most one variable, and substitution checks the same constraints as matching.
-//! The parsed form also gives the directory where the walk starts, how deep the walk goes, the footprint used for overlap checks, and the tail of a matched path for the ignore globs.
+//! Parsed patterns consist of segments. To match a path, Replica reads each variable's value out of the path and checks it against the variable's constraints. To substitute a binding, Replica writes the values back into the pattern to get a path.
+//! For a matched path, substituting its binding gives back the same path. This round trip depends on these rules:
+//! - a pattern has at most one multi-segment variable
+//! - each segment has at most one variable
+//! - substitution checks the same constraints as matching
+//!
+//! From the parsed form, Replica also gets:
+//! - the root directory for the walk
+//! - the maximum depth of the walk
+//! - the footprint for overlap checks
+//! - the tail of a matched path, for the ignore globs
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -15,17 +23,17 @@ use regex::Regex;
 /// Variable values keyed by variable name.
 pub type Binding = BTreeMap<String, String>;
 
-/// A constraint on the value of a variable: either a glob, where `*` stays within a segment and `**` crosses segments, or an anchored regular expression.
+/// Constraint on the value of a variable: a glob, an anchored regular expression, or the negation of another constraint. In a glob, `*` stays within a segment, while `**` crosses segments.
 #[derive(Clone, Debug)]
 pub enum Constraint {
     Glob { text: String, matcher: GlobMatcher },
     Regex { text: String, regex: Regex },
-    /// A constraint written with a leading `!`. It accepts the values the inner constraint rejects.
+    /// Constraint written with a leading `!`. It accepts a value when the inner constraint rejects that value.
     Not { text: String, inner: Box<Constraint> },
 }
 
 impl Constraint {
-    /// Parse constraint text. `~re~` is a regular expression, a leading `!` negates the rest, and anything else is a glob.
+    /// Parse constraint text. Text in the form `~re~` becomes a regular expression. A leading `!` negates the rest of the text. Anything else becomes a glob.
     pub fn parse(text: &str) -> Result<Constraint> {
         let text = text.trim();
         if text.is_empty() {
@@ -51,14 +59,14 @@ impl Constraint {
         }
     }
 
-    /// The constraint as written.
+    /// Constraint text as written.
     pub fn text(&self) -> &str {
         match self {
             Constraint::Glob { text, .. } | Constraint::Regex { text, .. } | Constraint::Not { text, .. } => text,
         }
     }
 
-    /// The number of segments a glob spans, so the walk can stop at that depth. None for a glob with `**` or a character class, and for the other kinds of constraint, since the walk then has no fixed depth to stop at.
+    /// Number of path segments covered by a glob, for use as the stopping depth of the walk. For a glob with `**` or a character class, and for the other kinds of constraint, the result is None. In those cases the walk has no fixed depth.
     fn segment_count(&self) -> Option<usize> {
         match self {
             Constraint::Glob { text, .. } if !text.contains("**") && !text.contains('[') => Some(text.matches('/').count() + 1),
@@ -74,11 +82,11 @@ impl PartialEq for Constraint {
 }
 impl Eq for Constraint {}
 
-/// A variable declared in a pattern.
+/// Variable declared in a pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Var {
     pub name: String,
-    /// True for `{name...}`, which binds one or more segments.
+    /// True for `{name...}`. Such a variable binds one or more segments.
     pub multi: bool,
     /// Constraints from the pattern text and from a `where` block. A value must satisfy all of them.
     pub constraints: Vec<Constraint>,
@@ -91,7 +99,7 @@ impl Var {
     }
 }
 
-/// A segment of a pattern: literal text around at most one variable.
+/// Segment of a pattern: literal text around at most one variable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Segment {
     before: String,
@@ -100,13 +108,13 @@ struct Segment {
 }
 
 impl Segment {
-    /// A segment with no variable.
+    /// Build a segment of literal text with no variable.
     fn literal(text: &str) -> Segment {
         Segment { before: text.to_owned(), var: None, after: String::new() }
     }
 }
 
-/// A parsed path pattern.
+/// Path pattern after parsing.
 #[derive(Clone, Debug)]
 pub struct Pattern {
     text: String,
@@ -136,7 +144,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Pattern {
-    /// Parse pattern text. A leading `~` expands to the home directory, after which the path must be absolute. A trailing `/` is short for `/{path...}`.
+    /// Parse pattern text. A leading `~` expands to the home directory. After that expansion, the path must be absolute. A trailing `/` is short for `/{path...}`.
     pub fn parse(text: &str) -> Result<Pattern> {
         let expanded = shellexpand::tilde(text.trim()).into_owned();
         if !expanded.starts_with('/') {
@@ -162,7 +170,7 @@ impl Pattern {
             let close = matching_close(raw, open).with_context(|| format!("unclosed {{ in pattern {text:?}"))?;
             let after = &raw[close + 1..];
             if after.contains('{') {
-                bail!("segment {raw:?} of pattern {text:?} holds two variables; a segment may hold one");
+                bail!("segment {raw:?} of pattern {text:?} holds two variables. A segment may hold at most one.");
             }
             let inner = &raw[open + 1..close];
             let (spec, constraint) = match inner.find(':') {
@@ -181,7 +189,7 @@ impl Pattern {
                 bail!("variable {{{name}}} repeats in pattern {text:?}");
             }
             if vars.iter().any(|v| v.multi) {
-                bail!("pattern {text:?} has a variable after its multi-segment variable; {{name...}} must be the last variable");
+                bail!("pattern {text:?} has a variable after its multi-segment variable. A {{name...}} variable must come last.");
             }
             let constraints = match constraint {
                 Some(c) => vec![Constraint::parse(c).with_context(|| format!("variable {{{name}}} in pattern {text:?}"))?],
@@ -198,39 +206,39 @@ impl Pattern {
         Ok(Pattern { text: body, segments, vars, regex, root })
     }
 
-    /// The pattern text with `~` expanded and a trailing `/` written out as `/{path...}`.
+    /// Pattern text with `~` expanded and a trailing `/` written out as `/{path...}`.
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// The variables in order of appearance.
+    /// Variables in order of appearance.
     pub fn vars(&self) -> &[Var] {
         &self.vars
     }
 
-    /// The variable names as a set.
+    /// Set of variable names.
     pub fn var_names(&self) -> BTreeSet<&str> {
         self.vars.iter().map(|v| v.name.as_str()).collect()
     }
 
-    /// Add a constraint to a variable, as a `where` block does. Fails if the pattern has no variable by that name.
+    /// Add a constraint to a variable, as a `where` block does, or return an error for an unknown variable name.
     pub fn constrain(&mut self, name: &str, constraint: Constraint) -> Result<()> {
         let var = self.vars.iter_mut().find(|v| v.name == name).with_context(|| format!("pattern {} has no variable {{{name}}}", self.text))?;
         var.constraints.push(constraint);
         Ok(())
     }
 
-    /// The directory where the walk for matching files starts: the path made of the literal segments before the first variable, or the parent directory if the pattern has no variables.
+    /// Starting directory for the walk over matching files. It consists of the literal segments before the first variable. For a pattern with no variables, it is the parent directory of the file.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// The part of the filesystem the pattern covers, for overlap checks. It is the root, or the file itself if the pattern has no variables.
+    /// Part of the filesystem covered by the pattern, for overlap checks: the root, or the file itself for a pattern with no variables.
     pub fn footprint(&self) -> PathBuf {
         if self.vars.is_empty() { PathBuf::from(&self.text) } else { self.root.clone() }
     }
 
-    /// How many segments a matching file lies below the root, counting its own, or None if a multi-segment variable allows any depth.
+    /// Depth of a matching file below the root, in segments, counting the file's own segment, or None when a multi-segment variable allows any depth.
     pub fn depth(&self) -> Option<usize> {
         let fixed = self.segments.len() - self.root_segments();
         match self.vars.iter().find(|v| v.multi) {
@@ -242,12 +250,12 @@ impl Pattern {
         }
     }
 
-    /// The number of segments in the root below `/`.
+    /// Number of segments in the root below `/`.
     fn root_segments(&self) -> usize {
         if self.vars.is_empty() { self.segments.len() - 1 } else { self.segments.iter().take_while(|s| s.var.is_none()).count() }
     }
 
-    /// The binding for an absolute path, or None if the path does not match the pattern or a value fails its constraints.
+    /// Binding for an absolute path, or None when the path fails to match the pattern or a value fails its constraints.
     pub fn matches(&self, path: &Path) -> Option<Binding> {
         let text = path.to_string_lossy();
         let caps = self.regex.captures(&text)?;
@@ -262,16 +270,16 @@ impl Pattern {
         Some(binding)
     }
 
-    /// The path for a binding. Fails if the binding lacks a variable or a value does not fit its variable.
+    /// Path for a binding, or an error when the binding lacks a variable or a value is invalid for its variable.
     pub fn substitute(&self, binding: &Binding) -> Result<PathBuf> {
         Ok(PathBuf::from(self.bound_text(binding, true)?))
     }
 
-    /// Fill in some of the variables and return a pattern over the rest. The new text is parsed again, so when the filled-in variables come first, the root moves down past them.
+    /// Fill in some of the variables and return a pattern over the rest. Parse the new text again to recompute the root. When the filled-in variables come first, the new root moves down past them.
     pub fn bind(&self, binding: &Binding) -> Result<Pattern> {
         let text = self.bound_text(binding, false)?;
         let mut out = Pattern::parse(&text)?;
-        // Constraints from a where block are missing from the text, so they are copied over from the original variables.
+        // Copy constraints from a where block over from the original variables. Those constraints are absent from the text.
         for var in &self.vars {
             if let Some(target) = out.vars.iter_mut().find(|v| v.name == var.name) {
                 target.constraints = var.constraints.clone();
@@ -280,7 +288,7 @@ impl Pattern {
         Ok(out)
     }
 
-    /// The pattern text with each bound variable replaced by its value. If `complete` is set, an unbound variable is an error. Otherwise it is written back in braces with its first constraint.
+    /// Pattern text with each bound variable replaced by its value. With `complete` set, an unbound variable is an error. Without it, the unbound variable goes back in braces with its first constraint.
     fn bound_text(&self, binding: &Binding, complete: bool) -> Result<String> {
         let mut out = String::new();
         for seg in &self.segments {
@@ -291,7 +299,7 @@ impl Pattern {
                 match binding.get(&var.name) {
                     Some(value) => {
                         if value.is_empty() || (!var.multi && value.contains('/')) || !var.admits(value) {
-                            bail!("value {value:?} does not fit variable {{{}}} of pattern {}", var.name, self.text);
+                            bail!("value {value:?} is invalid for variable {{{}}} of pattern {}", var.name, self.text);
                         }
                         out.push_str(value);
                     }
@@ -315,20 +323,23 @@ impl Pattern {
         Ok(out)
     }
 
-    /// The part of `path` below the root, or None if the path is not below it.
+    /// Part of `path` below the root, or None for a path outside the root.
     pub fn tail(&self, path: &Path) -> Option<String> {
-        let job = path.strip_prefix(&self.root).ok()?;
-        let text = job.to_string_lossy().into_owned();
+        let relative = path.strip_prefix(&self.root).ok()?;
+        let text = relative.to_string_lossy().into_owned();
         if text.is_empty() { None } else { Some(text) }
     }
 
-    /// Each variable with the depth of its segment below the root, in pattern order. The fan-out walk lists directories at these depths.
+    /// Variables in pattern order, each with the depth of its segment below the root. To find split values, `enumerate_split` lists directories at these depths.
     pub fn var_segments(&self) -> Vec<(usize, &Var)> {
         let root = self.root_segments();
         self.segments.iter().enumerate().filter_map(|(i, s)| s.var.map(|v| (i - root, &self.vars[v]))).collect()
     }
 
-    /// Match a directory entry name against the segment at `depth` below the root. The result is None if the name does not fit, Some(None) if the segment is literal and the name equals it, and Some(Some((variable, value))) if the segment holds a variable and the name gives it a value.
+    /// Match a directory entry name against the segment at `depth` below the root. The possible results:
+    /// - None, when the name fails to fit the segment
+    /// - Some(None), when the segment is literal and equal to the name
+    /// - Some(Some((variable, value))), when the segment holds a variable and the name gives it a value
     pub fn match_segment(&self, depth: usize, name: &str) -> Option<Option<(String, String)>> {
         let seg = self.segments.get(self.root_segments() + depth)?;
         match seg.var {
@@ -341,19 +352,19 @@ impl Pattern {
         }
     }
 
-    /// The literal text of the segment at `depth` below the root, or None if that segment holds a variable or is past the end.
+    /// Literal text of the segment at `depth` below the root, or None for a variable segment or a depth past the end.
     pub fn segment_literal(&self, depth: usize) -> Option<&str> {
         let seg = self.segments.get(self.root_segments() + depth)?;
         seg.var.is_none().then_some(seg.before.as_str())
     }
 
-    /// The number of segments below the root, which limits how deep the fan-out walk goes.
+    /// Number of segments below the root, used as the depth limit for the walk over split values.
     pub fn segments_below_root(&self) -> usize {
         self.segments.len() - self.root_segments()
     }
 }
 
-/// Split pattern text on `/` outside braces, so a constraint such as `{path...: docs/*.md}` stays within its segment.
+/// Split pattern text at each `/` outside braces. With this rule, a constraint such as `{path...: docs/*.md}` stays within its segment.
 fn split_segments(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -373,7 +384,7 @@ fn split_segments(text: &str) -> Vec<&str> {
     out
 }
 
-/// Find the `}` closing the brace at `open`, counting nested braces so a regular expression such as `\d{4}` stays inside its variable.
+/// Find the `}` matching the brace at `open`. Nested braces count toward the depth. As a result, a regular expression such as `\d{4}` stays inside its variable.
 fn matching_close(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (i, c) in text[open..].char_indices() {
@@ -391,7 +402,7 @@ fn matching_close(text: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// Compile the regular expression used for matching. A single-segment variable captures one segment, a multi-segment variable captures one or more, and the literal text around them is escaped.
+/// Compile the regular expression for matching. Literal text in the pattern is escaped. Single-segment variables capture one segment, while multi-segment variables capture one or more.
 fn build_regex(segments: &[Segment], vars: &[Var]) -> Regex {
     let mut rx = String::from("^");
     for seg in segments {
@@ -406,7 +417,7 @@ fn build_regex(segments: &[Segment], vars: &[Var]) -> Regex {
     Regex::new(&rx).expect("escaped literals and fixed groups form a valid regex")
 }
 
-/// The literal directory prefix: the segments before the first variable, or the parent directory if there is no variable.
+/// Literal directory prefix of a pattern: the segments before the first variable, or the parent directory for a pattern with no variables.
 fn root_of(segments: &[Segment]) -> PathBuf {
     let literal: Vec<&str> = segments.iter().take_while(|s| s.var.is_none()).map(|s| s.before.as_str()).collect();
     let take = if literal.len() == segments.len() { literal.len() - 1 } else { literal.len() };
@@ -417,7 +428,7 @@ fn root_of(segments: &[Segment]) -> PathBuf {
     root
 }
 
-/// A binding as text: the value alone if there is one variable, otherwise `name=value` pairs in name order.
+/// Binding as text: the lone value for a single variable, or else `name=value` pairs in name order.
 pub fn describe_binding(binding: &Binding) -> String {
     match binding.len() {
         1 => binding.values().next().cloned().unwrap_or_default(),
@@ -466,7 +477,7 @@ mod tests {
         assert!(p.matches(Path::new("/u/lib/app.js")).is_some());
         assert!(p.matches(Path::new("/u/lib/sub/app.js")).is_none(), "a single star stays within one segment");
         assert!(p.matches(Path::new("/u/lib/notes.txt")).is_none());
-        // A where-block constraint applies on top of the inline one.
+        // Constraints from a where block apply on top of the inline one.
         p.constrain("path", Constraint::parse("a*").unwrap()).unwrap();
         assert!(p.matches(Path::new("/u/lib/app.js")).is_some());
         assert!(p.matches(Path::new("/u/lib/util.js")).is_none());
@@ -517,7 +528,7 @@ mod tests {
         assert_eq!(bound.text(), "/u/Projects/alpha/docs/style/{path...}");
         assert_eq!(bound.root(), Path::new("/u/Projects/alpha/docs/style"));
         assert_eq!(bound.var_names(), BTreeSet::from(["path"]));
-        // The bound pattern keeps the constraints of the variables still unbound.
+        // Unbound variables keep their constraints in the bound pattern.
         let c = Pattern::parse("/u/Projects/{project: [a-z]*}/docs/{path...: *.md}").unwrap();
         let bound = c.bind(&bind(&[("project", "alpha")])).unwrap();
         assert_eq!(bound.text(), "/u/Projects/alpha/docs/{path...: *.md}");

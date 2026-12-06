@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer};
 use serde_norway::{Mapping, Value};
 
-/// The top level of the main file and of included files.
+/// Top level of the main config file or of an included file.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FileText {
@@ -29,10 +29,10 @@ pub struct FileText {
     pub include: Vec<String>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
-    /// Profiles stay as raw YAML until a job merges them in. Their fields are checked separately beforehand, so a typo in a profile is reported against the profile.
+    /// Profiles stay as raw YAML until a job merges them in. Their fields get a separate check beforehand. That way a typo in a profile is reported against the profile itself.
     #[serde(default)]
     pub profiles: Mapping,
-    /// Jobs stay as raw YAML too, because their profiles and variables are merged in before the typed form is built.
+    /// Jobs stay as raw YAML too. Their profiles and variables have to be merged in before the typed form can be built.
     #[serde(default)]
     pub jobs: Mapping,
 }
@@ -59,7 +59,7 @@ pub struct DashboardText {
 fn default_recent_events() -> usize { 200 }
 fn default_refresh() -> u64 { 10 }
 
-/// A job body after its profiles are merged in and its variables are expanded.
+/// Job body after its profiles are merged in and its variables are expanded.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct JobText {
@@ -97,10 +97,10 @@ pub struct JobText {
 
 fn default_true() -> bool { true }
 
-/// The fields a job body may have. Profiles are checked against this list too.
-pub const RELATION_FIELDS: [&str; 16] = ["profile", "vars", "each", "sides", "where", "split", "flow", "resolve", "ignore", "copy_times", "read_only", "watch", "log", "on", "transform", "profiles"];
+/// Fields allowed in a job body. Profiles are checked against this list too.
+pub const JOB_FIELDS: [&str; 15] = ["profile", "vars", "each", "sides", "where", "split", "flow", "resolve", "ignore", "copy_times", "read_only", "watch", "log", "on", "transform"];
 
-/// A command, written either as a bare string or as a mapping with `run` and `timeout`.
+/// Shell command from the config, written as a bare string or as a mapping with `run` and `timeout`.
 #[derive(Clone, Debug)]
 pub struct CommandText {
     pub run: String,
@@ -118,22 +118,22 @@ impl<'de> Deserialize<'de> for CommandText {
                 let full: Full = serde_norway::from_value(v).map_err(serde::de::Error::custom)?;
                 Ok(CommandText { run: full.run, timeout: full.timeout })
             }
-            other => Err(serde::de::Error::custom(format!("a command is a string or a mapping with run and timeout, not {}", yaml_kind(&other)))),
+            other => Err(serde::de::Error::custom(format!("a command is {}. Write it as a string, or as a mapping with run and an optional timeout", yaml_kind(&other)))),
         }
     }
 }
 
-/// Accept a bare number as well as a string, so `interval: 0` reaches the duration check and gets its clear error message instead of a YAML type error.
+/// Accept a bare number as well as a string. A value such as `interval: 0` then goes on to the duration check, where it gets a clear error message in place of a YAML type error.
 pub fn string_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         Value::String(s) => Ok(Some(s)),
         Value::Number(n) => Ok(Some(n.to_string())),
-        other => Err(serde::de::Error::custom(format!("expected a string such as \"30s\" or \"100MB\", not {}", yaml_kind(&other)))),
+        other => Err(serde::de::Error::custom(format!("a duration or size setting is {}. Write a duration such as \"30s\" or a size such as \"100MB\"", yaml_kind(&other)))),
     }
 }
 
-/// Accept a string or a YAML null, so `flow` or `resolve` can be left blank.
+/// Accept a string or a YAML null. A blank `flow` or `resolve` then reads as an empty string.
 pub fn string_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
@@ -151,7 +151,7 @@ pub fn yaml_kind(v: &Value) -> &'static str {
     }
 }
 
-/// Rename the `where` key to `where_` before deserializing, to match the struct field. The field needs the underscore because `where` is a Rust keyword.
+/// Rename the `where` key to `where_`, the name of the struct field, before deserializing. Rust reserves `where` as a keyword.
 pub fn rename_where(body: &mut Mapping) {
     if let Some(v) = body.remove(Value::String("where".into())) {
         body.insert(Value::String("where_".into()), v);

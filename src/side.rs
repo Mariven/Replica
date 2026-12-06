@@ -1,6 +1,6 @@
-//! Sides, keys, and locations. A job refers to its sides by name. This module expands each side into locations on disk and works out which files at different locations are copies of each other.
+//! Sides, keys, and locations. A job refers to its sides by name. Functions here expand each side into locations on disk. They also give each file a key, to match up copies of the same file across locations.
 //!
-//! A side lists one or more patterns. The variables that appear on all the sides of a job are its identity variables, and their values make up a file's key. When a variable appears on only some of the sides, each of those sides becomes several locations, one for each set of values found on disk.
+//! Within a job, each side lists one or more patterns. Variables found on all sides of the job are identity variables. Their values make up the key of a file. Split variables appear on just some of the sides. Each side with a split variable becomes several locations, one for each set of values found on disk.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -11,30 +11,30 @@ use anyhow::{Context, Result, bail};
 use crate::disk::{EntryKind, Disk};
 use crate::pattern::{Binding, Pattern, describe_binding};
 
-/// Separates the `name=value` pairs in a key's canonical text. It is a control character, which is safe to use because the values are paths.
+/// Separator between the `name=value` pairs in a key's canonical text. As a control character, it is safe to use between values made of file paths.
 const KEY_SEP: char = '\u{1f}';
 
-/// The identity of a file within a job: the values of its identity variables.
+/// Identity of a file within a job, made of the values of its identity variables.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(Binding);
 
 impl Key {
-    /// A key from a full binding, keeping only the identity variables.
+    /// Build a key from the identity variables of a full binding.
     pub fn from_binding(binding: &Binding, identity: &BTreeSet<String>) -> Key {
         Key(binding.iter().filter(|(k, _)| identity.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 
-    /// The key of a job without identity variables.
+    /// Empty key, for a job with no identity variables.
     pub fn empty() -> Key {
         Key(Binding::new())
     }
 
-    /// The identity variables and their values.
+    /// Identity variables of the key, with their values.
     pub fn binding(&self) -> &Binding {
         &self.0
     }
 
-    /// The stable text stored in the database: `name=value` pairs in name order.
+    /// Stable text for the database, made of `name=value` pairs in name order.
     pub fn canonical(&self) -> String {
         self.0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(&KEY_SEP.to_string())
     }
@@ -49,21 +49,21 @@ impl Key {
 }
 
 impl fmt::Display for Key {
-    /// Show the value alone if the key has one variable, and `name=value` pairs if it has more. The empty key shows as `(the file)`.
+    /// Show a key with one variable as its value alone. Show a larger key as `name=value` pairs, and the empty key as `(the file)`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.is_empty() { f.write_str("(the file)") } else { f.write_str(&describe_binding(&self.0)) }
     }
 }
 
-/// A pattern of a side, with a label if the side lists several patterns.
+/// Entry in a side's list of patterns, with a label when the side lists several.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabeledPattern {
-    /// If the side lists several patterns, the map key or the pattern text as written.
+    /// Map key or written pattern text, present when the side lists several patterns.
     pub label: Option<String>,
     pub pattern: Pattern,
 }
 
-/// A side of a job, with the patterns listed for it.
+/// Named end of a job, such as `source` or `dest`, with its list of patterns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Side {
     pub name: String,
@@ -71,17 +71,17 @@ pub struct Side {
 }
 
 impl Side {
-    /// A side with one pattern.
+    /// Build a side from a single pattern.
     pub fn single(name: &str, pattern: Pattern) -> Side {
         Side { name: name.to_owned(), patterns: vec![LabeledPattern { label: None, pattern }] }
     }
 
-    /// The variable names appearing in any of the side's patterns.
+    /// Names of the variables in any of the side's patterns.
     pub fn var_names(&self) -> BTreeSet<String> {
         self.patterns.iter().flat_map(|l| l.pattern.var_names().into_iter().map(str::to_owned)).collect()
     }
 
-    /// The locations of the side. A pattern with fan-out variables gives a location for each set of values found on disk.
+    /// Expand the side into locations. For a pattern with split variables, list the folders on disk and make a location for each set of values.
     pub fn expand(&self, identity: &BTreeSet<String>, disk: &dyn Disk) -> Result<Vec<Location>> {
         let mut out = Vec::new();
         for loc in &self.patterns {
@@ -99,14 +99,14 @@ impl Side {
     }
 }
 
-/// Find the values of the fan-out variables by listing directories below the pattern's root, a segment at a time. The loader checks that fan-out variables come before identity variables, so the walk stops after the last fan-out segment.
+/// Find the values of the split variables by listing directories below the pattern's root, one segment at a time. Since `validate_vars` requires split variables to come before identity variables, the walk stops after the last split segment.
 fn enumerate_split(pattern: &Pattern, split: &BTreeSet<String>, disk: &dyn Disk) -> Result<Vec<Binding>> {
     let last_split = pattern.var_segments().iter().filter(|(_, v)| split.contains(&v.name)).map(|(d, _)| *d).max().unwrap_or(0);
     let mut frontier: Vec<(PathBuf, Binding)> = vec![(pattern.root().to_path_buf(), Binding::new())];
     for depth in 0..=last_split {
         let mut next = Vec::new();
         for (dir, binding) in frontier {
-            // A literal segment is appended to the path without listing the directory. A variable segment is matched against each entry in it.
+            // Literal segments extend the path directly, with no listing. For a variable segment, match each entry of the directory against the segment.
             if let Some(name) = pattern.segment_literal(depth) {
                 next.push((dir.join(name), binding));
                 continue;
@@ -128,15 +128,19 @@ fn enumerate_split(pattern: &Pattern, split: &BTreeSet<String>, disk: &dyn Disk)
     Ok(frontier.into_iter().map(|(_, b)| b).collect())
 }
 
-/// A location of a side on disk. It has the side name, a label if the side lists several patterns, the fan-out values, and the pattern with those values filled in.
+/// Folder or file on disk covered by a side. Each location carries:
+/// - the side name
+/// - a label, when the side lists several patterns
+/// - the values of the split variables
+/// - the pattern with those values filled in
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
     pub side: String,
     pub label: Option<String>,
     pub split: Binding,
-    /// The pattern with the fan-out values filled in, leaving only identity variables.
+    /// Pattern with the split values filled in. Identity variables are the only variables left in it.
     pub pattern: Pattern,
-    /// The id the database keeps records under: the side name, followed by `[label]` and `[name=value, ...]` when they apply.
+    /// Database id for the location's records. It consists of the side name, followed by `[label]` and `[name=value, ...]` when they apply.
     id: String,
 }
 
@@ -154,27 +158,27 @@ impl Location {
         Location { side: side.to_owned(), label, split, pattern, id }
     }
 
-    /// The id the database keeps this location's records under.
+    /// Database id for this location's records.
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// The directory holding the location's files, or the parent directory of its single file.
+    /// Directory with the location's files, or the parent directory for a single-file location.
     pub fn root(&self) -> &Path {
         self.pattern.root()
     }
 
-    /// The path of a key at this location.
+    /// Path of the file for a key at this location.
     pub fn locate(&self, key: &Key) -> Result<PathBuf> {
         self.pattern.substitute(key.binding())
     }
 
-    /// The key of a path, or None if the path does not match the location's pattern.
+    /// Key for a path, or None when the path falls outside the location's pattern.
     pub fn identify(&self, path: &Path, identity: &BTreeSet<String>) -> Option<Key> {
         self.pattern.matches(path).map(|b| Key::from_binding(&b, identity))
     }
 
-    /// The text shown after the side name: the fan-out values if there are any, otherwise the label if there is one.
+    /// Text to show after the side name: the split values when present, or else the label.
     pub fn qualifier(&self) -> Option<String> {
         if !self.split.is_empty() {
             Some(self.split.values().cloned().collect::<Vec<_>>().join(", "))
@@ -196,7 +200,7 @@ pub fn display_names(locations: &[Location]) -> Vec<String> {
                 return format!("{} ({q})", r.side);
             }
         }
-        // Lengthen the path suffix a component at a time until no other location of the side ends the same way.
+        // Add path components to the suffix until it is unique among the side's locations.
         let comps = |x: &Location| -> Vec<String> { x.pattern.footprint().iter().map(|c| c.to_string_lossy().into_owned()).collect() };
         let own = comps(r);
         let others: Vec<Vec<String>> = siblings.iter().map(|o| comps(o)).collect();
@@ -212,27 +216,27 @@ pub fn display_names(locations: &[Location]) -> Vec<String> {
     }).collect()
 }
 
-/// Check the variables of a job against the identity and fan-out sets from the loader. Each pattern must have all the identity variables. A fan-out variable must match a single segment and come before any identity variable.
+/// Check the variables of a job against the identity and split sets from the loader. Each pattern needs all the identity variables. Split variables must match a single segment and come before the identity variables.
 pub fn validate_vars(sides: &[Side], identity: &BTreeSet<String>, split: &BTreeSet<String>) -> Result<()> {
     for side in sides {
         for loc in &side.patterns {
             let own: BTreeSet<String> = loc.pattern.var_names().into_iter().map(str::to_owned).collect();
             let missing: Vec<&String> = identity.iter().filter(|v| !own.contains(*v)).collect();
             if !missing.is_empty() {
-                bail!("side {:?}: pattern {} lacks identity variable(s) {:?}, which its sibling patterns have", side.name, loc.pattern, missing);
+                bail!("side {:?}: pattern {} lacks identity variable(s) {:?}. All patterns of a job need the same identity variables.", side.name, loc.pattern, missing);
             }
             for var in loc.pattern.vars() {
                 if split.contains(&var.name) && var.multi {
-                    bail!("side {:?}: fan-out variable {{{}...}} must match a single segment, since locations are enumerated from directory entries", side.name, var.name);
+                    bail!("side {:?}: split variable {{{}...}} must match a single segment. Replica finds split values by listing directory entries.", side.name, var.name);
                 }
             }
-            // Fan-out variables must come first so that a location's root is a directory above all of its files.
+            // With split variables first, a location's root is a directory above all of its files.
             let segs = loc.pattern.var_segments();
             let first_identity = segs.iter().filter(|(_, v)| identity.contains(&v.name)).map(|(d, _)| *d).min();
             let last_split = segs.iter().filter(|(_, v)| split.contains(&v.name)).map(|(d, _)| *d).max();
             if let (Some(fi), Some(lf)) = (first_identity, last_split) {
                 if lf > fi {
-                    bail!("side {:?}: pattern {} has a fan-out variable after an identity variable; fan-out variables must come first", side.name, loc.pattern);
+                    bail!("side {:?}: pattern {} has a split variable after an identity variable. Split variables must come first.", side.name, loc.pattern);
                 }
             }
         }
@@ -240,7 +244,7 @@ pub fn validate_vars(sides: &[Side], identity: &BTreeSet<String>, split: &BTreeS
     Ok(())
 }
 
-/// Walk a location and collect the keys of its files. The walk goes down to the pattern's depth, skips files whose tail matches an ignore glob, and matches the other regular files against the pattern.
+/// Walk a location down to the pattern's depth and collect the keys of its files. Files with a tail matching an ignore glob are skipped. Other regular files are matched against the pattern.
 pub fn discover_keys(location: &Location, identity: &BTreeSet<String>, ignore: &[globset::GlobMatcher], disk: &dyn Disk) -> Result<Discovery> {
     let mut found = Discovery::default();
     let root = location.root();
@@ -249,9 +253,9 @@ pub fn discover_keys(location: &Location, identity: &BTreeSet<String>, ignore: &
         return Ok(found);
     }
     let mut stack = vec![PathBuf::new()];
-    while let Some(job) = stack.pop() {
-        let dir = root.join(&job);
-        let depth = job.components().count();
+    while let Some(relative) = stack.pop() {
+        let dir = root.join(&relative);
+        let depth = relative.components().count();
         let entries = match disk.list(&dir) {
             Ok(e) => e,
             Err(e) if depth == 0 => return Err(e).with_context(|| format!("walking {}", dir.display())),
@@ -261,10 +265,10 @@ pub fn discover_keys(location: &Location, identity: &BTreeSet<String>, ignore: &
             }
         };
         for entry in entries {
-            let child = job.join(&entry.name);
+            let child = relative.join(&entry.name);
             match entry.kind {
                 EntryKind::Dir => {
-                    // Files in this subdirectory are depth + 2 segments below the root, so descend only if that is within max_depth.
+                    // Files in this subdirectory lie depth + 2 segments below the root. Descend into it when that depth is within max_depth.
                     if max_depth.is_none_or(|max| depth + 1 < max) {
                         stack.push(child);
                     }
@@ -292,7 +296,7 @@ pub struct Discovery {
     pub failures: Vec<String>,
 }
 
-/// Compile the ignore globs. Each is matched against the tail of a path, with `*` staying within a segment.
+/// Compile the ignore globs for matching against the tail of a path. In these globs, `*` stays within a segment.
 pub fn compile_ignore(globs: &[String]) -> Result<Vec<globset::GlobMatcher>> {
     globs.iter().map(|g| {
         Ok(globset::GlobBuilder::new(g).literal_separator(true).build().with_context(|| format!("bad ignore glob {g:?}"))?.compile_matcher())
@@ -338,7 +342,7 @@ mod tests {
         let sides = vec![side("source", "/u/rules/main.md"), side("dest", "/u/Projects/{project}/docs/style/main.md")];
         assert!(validate_vars(&sides, &set(&[]), &set(&["project"])).is_ok());
         let bad = vec![side("a", "/x/{name}/{project}/f.md"), side("b", "/y/{name}.md")];
-        assert!(validate_vars(&bad, &set(&["name"]), &set(&["project"])).unwrap_err().to_string().contains("fan-out variable after"));
+        assert!(validate_vars(&bad, &set(&["name"]), &set(&["project"])).unwrap_err().to_string().contains("split variable after"));
         let multi = vec![side("a", "/x/{sub...}/f.md"), side("b", "/y/f.md")];
         assert!(validate_vars(&multi, &set(&[]), &set(&["sub"])).unwrap_err().to_string().contains("single segment"));
         let mixed = Side { name: "d".into(), patterns: vec![
@@ -366,7 +370,7 @@ mod tests {
         assert_eq!(locations[1].locate(&key).unwrap(), projects.join("beta/docs/guide.md"));
         assert_eq!(locations[1].identify(&projects.join("beta/docs/guide.md"), &set(&["path"])), Some(key));
         assert_eq!(display_names(&locations), vec!["dest (alpha)", "dest (beta)"]);
-        // A side without fan-out variables has a single location, shown by the side name alone.
+        // Sides with no split variables have a single location, shown by the side name alone.
         let plain = side("source", "/u/rules/");
         let one = plain.expand(&set(&["path"]), &Local).unwrap();
         assert_eq!(one.len(), 1);

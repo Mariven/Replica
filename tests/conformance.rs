@@ -1,4 +1,4 @@
-//! End-to-end tests of the core sync scenarios, run over temporary folders. The tests named case_1 to case_5 cover the use cases the project was built for: two folders both ways, a renamed file, a mirror into fixed folders, discovered fan-out, and a path rewrite.
+//! End-to-end tests of the core sync scenarios, run over temporary folders. Tests case_1 to case_5 cover the use cases replica was built for: two folders synced both ways, a file with a different name on each side, a mirror into listed folders, a split side found on disk, and a path rewrite.
 //! Each test loads jobs from YAML and builds an engine over a fresh state database. It then runs cycles and checks the files, records, report, and events.
 
 use std::fs;
@@ -16,12 +16,12 @@ use replica::side::Key;
 use replica::store::Store;
 use tempfile::TempDir;
 
-/// Load configuration text as the daemon does, with a fixed file path for error messages.
+/// Load config text the way replica does, with a fixed file path for error messages.
 fn load(yaml: &str) -> anyhow::Result<Loaded> {
     config::load(yaml, Path::new("/cfg/config.yaml"))
 }
 
-/// The error text from loading a configuration. Panics if the loader accepts it.
+/// Load a broken config and return the error text. Panics if the loader accepts it.
 fn load_error(yaml: &str) -> String {
     match load(yaml) {
         Err(e) => format!("{e:#}"),
@@ -65,12 +65,12 @@ fn write(path: impl AsRef<Path>, content: &str) {
     fs::write(path, content).unwrap();
 }
 
-/// The text of a file, or None if it is missing.
+/// Read a file as text, or None if it is missing.
 fn read(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Set a file's modification time to `secs` seconds after the Unix epoch, so tests can order files by mtime without depending on how fast they run.
+/// Set a file's modification time to `secs` seconds after the Unix epoch. Tests use this to order files by age regardless of how fast they run.
 fn set_mtime(path: impl AsRef<Path>, secs: u64) {
     let f = fs::File::options().write(true).open(path).unwrap();
     f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
@@ -81,7 +81,7 @@ fn count(events: &Events, prefix: &str) -> usize {
     events.lock().unwrap().iter().filter(|l| l.starts_with(prefix)).count()
 }
 
-/// The display names of a job's locations, in the order the report lists them.
+/// List the display names of a job's locations, in report order.
 fn location_names(eng: &Engine, job: usize) -> Vec<String> {
     eng.report().jobs[job].locations.iter().map(|r| r.name.clone()).collect()
 }
@@ -101,7 +101,7 @@ fn case_1_two_folders_bidirectional() {
         a.display(), b.display()
     ));
 
-    // The first cycle records both folders. After that, an edit on either side travels to the other.
+    // On the first cycle, replica records both folders. After that, an edit on either side travels to the other.
     eng.cycle(None).unwrap();
     write(a.join("app.js"), "console.log(2)");
     eng.cycle(None).unwrap();
@@ -111,7 +111,7 @@ fn case_1_two_folders_bidirectional() {
     eng.cycle(None).unwrap();
     assert_eq!(read(a.join("util.js")).unwrap(), "util v2");
 
-    // The constraint matches only .js files, so notes.txt is not copied.
+    // notes.txt stays behind, since the `where` constraint matches .js files only.
     assert_eq!(read(b.join("notes.txt")), None);
 }
 
@@ -121,26 +121,26 @@ fn case_2_rename_via_two_literal_files() {
     let (conf_dir, desk) = (tmp.path().join("nginx/conf.d"), tmp.path().join("Desktop"));
     write(conf_dir.join("default.conf"), "server {}");
 
-    // Each side is a single file, so two files with different names are related.
+    // Each side is a single file. A job like this pairs two files with different names.
     let eng = engine(&tmp, &format!(
         "    nginx-default:\n      sides: {{ source: \"{}/default.conf\", dest: \"{}/nginx-conf.txt\" }}\n      flow: \"source <-> dest [edit]\"\n",
         conf_dir.display(), desk.display()
     ));
 
-    // The first cycle records the source file. An empty file that then appears at dest is new, so it takes the source content.
+    // On the first cycle, replica records the source file. An empty file created at dest afterward counts as new and takes the source content.
     eng.cycle(None).unwrap();
     write(desk.join("nginx-conf.txt"), "");
     eng.cycle(None).unwrap();
     assert_eq!(read(desk.join("nginx-conf.txt")).unwrap(), "server {}");
 
-    // An edit to the Desktop copy travels back to default.conf.
+    // Edits to the Desktop copy travel back to default.conf.
     write(desk.join("nginx-conf.txt"), "server { listen 80; }");
     eng.cycle(None).unwrap();
     assert_eq!(read(conf_dir.join("default.conf")).unwrap(), "server { listen 80; }");
 }
 
 #[test]
-fn case_3_explicit_fan_out_mirror() {
+fn case_3_mirror_into_listed_folders() {
     let tmp = TempDir::new().unwrap();
     let rules = tmp.path().join("rules");
     let projects: Vec<PathBuf> = ["bouncer", "duckmaster", "screamio"].iter().map(|p| tmp.path().join(p).join("docs/style")).collect();
@@ -149,7 +149,7 @@ fn case_3_explicit_fan_out_mirror() {
         write(p.join("main_style.md"), "v1");
     }
 
-    // The dest side lists several patterns, and each becomes a location labeled with its pattern text.
+    // Several patterns are listed for the dest side. Each one becomes a location labeled with its pattern text.
     let listed: Vec<String> = projects.iter().map(|p| format!("          - \"{}/main_style.md\"", p.display())).collect();
     let eng = engine(&tmp, &format!(
         "    style-guide:\n      sides:\n        source: \"{}/main_style.md\"\n        dest:\n{}\n      flow: \"source -> dest [edit]\"\n",
@@ -163,19 +163,19 @@ fn case_3_explicit_fan_out_mirror() {
         assert_eq!(read(p.join("main_style.md")).unwrap(), "v2");
     }
 
-    // An edit at a dest location has no edge to leave by, so it is reverted to the source content.
+    // After a local edit at a dest location, replica finds no edge for it to travel along and reverts the file to the source content.
     write(projects[1].join("main_style.md"), "local heresy");
     eng.cycle(None).unwrap();
     assert_eq!(read(projects[1].join("main_style.md")).unwrap(), "v2");
 
-    // Locations of the same side are named by their label, which here is the pattern as written in the configuration.
+    // Locations of a side take their labels as names. In this job, each label is the pattern as written in the config.
     let mut expected = vec!["source".to_string()];
     expected.extend(projects.iter().map(|p| format!("dest ({}/main_style.md)", p.display())));
     assert_eq!(location_names(&eng, 0), expected);
 }
 
-/// YAML for the case 4 job, which copies a single source file into each project folder under `projects_dir`.
-fn style_guide_fan_out(rules: &Path, projects_dir: &Path) -> String {
+/// YAML for the case 4 job. It copies a single source file into each project folder under `projects_dir`.
+fn style_guide_split(rules: &Path, projects_dir: &Path) -> String {
     format!(
         "    style-guide-all:\n      sides:\n        source: \"{}/main_style.md\"\n        dest: \"{}/{{project}}/docs/style/main_style.md\"\n      split: [project]\n      flow: \"source -> dest [edit create]\"\n",
         rules.display(), projects_dir.display()
@@ -184,7 +184,7 @@ fn style_guide_fan_out(rules: &Path, projects_dir: &Path) -> String {
 
 #[test]
 
-fn case_4_discovered_fan_out() {
+fn case_4_discovered_split() {
     let tmp = TempDir::new().unwrap();
     let rules = tmp.path().join("rules");
     let projects_dir = tmp.path().join("Projects");
@@ -193,15 +193,15 @@ fn case_4_discovered_fan_out() {
         write(projects_dir.join(p).join("docs/style/main_style.md"), "old");
     }
 
-    // The split variable matches each folder under Projects, giving a location per project.
-    let eng = engine(&tmp, &style_guide_fan_out(&rules, &projects_dir));
+    // For each folder under Projects, the split variable gives the job a location.
+    let eng = engine(&tmp, &style_guide_split(&rules, &projects_dir));
 
     eng.cycle(None).unwrap();
     for p in ["bouncer", "duckmaster"] {
         assert_eq!(read(projects_dir.join(p).join("docs/style/main_style.md")).unwrap(), "v1");
     }
 
-    // A project folder added later is found on the next cycle and gets the style guide over the create edge.
+    // On the next cycle, replica finds a project folder added later and copies the style guide into it over the create edge.
     fs::create_dir_all(projects_dir.join("screamio")).unwrap();
     eng.cycle(None).unwrap();
     assert_eq!(read(projects_dir.join("screamio/docs/style/main_style.md")).unwrap(), "v1");
@@ -211,7 +211,7 @@ fn case_4_discovered_fan_out() {
 }
 
 #[test]
-fn case_4_discovered_fan_out_seeds_the_projects_present_at_start() {
+fn case_4_discovered_split_fills_the_projects_present_at_start() {
     let tmp = TempDir::new().unwrap();
     let rules = tmp.path().join("rules");
     let projects_dir = tmp.path().join("Projects");
@@ -219,17 +219,17 @@ fn case_4_discovered_fan_out_seeds_the_projects_present_at_start() {
     for p in ["bouncer", "duckmaster"] {
         write(projects_dir.join(p).join("docs/style/main_style.md"), "old");
     }
-    // A project folder without a docs folder still gets a location, because the variable matches the folders directly under Projects.
+    // screamio has no docs folder yet. It still gets a location, since the split variable matches the folders directly under Projects.
     fs::create_dir_all(projects_dir.join("screamio")).unwrap();
 
-    // The first cycle copies the source content into each project. screamio has no file yet, so it gets one over the create edge.
-    let eng = engine(&tmp, &style_guide_fan_out(&rules, &projects_dir));
+    // On the first cycle, replica copies the source content into each project. screamio gets its file over the create edge.
+    let eng = engine(&tmp, &style_guide_split(&rules, &projects_dir));
     eng.cycle(None).unwrap();
     for p in ["bouncer", "duckmaster", "screamio"] {
         assert_eq!(read(projects_dir.join(p).join("docs/style/main_style.md")).unwrap(), "v1");
     }
 
-    // A later edit at the source reaches each project. An edit at a project has no edge to leave by, so it is reverted.
+    // Later edits at the source reach each project. An edit made inside a project has no edge to travel along. Replica reverts it on the next sync.
     write(rules.join("main_style.md"), "v2");
     eng.cycle(None).unwrap();
     write(projects_dir.join("bouncer/docs/style/main_style.md"), "local heresy");
@@ -256,10 +256,10 @@ fn case_5_path_template_rewrite() {
         flat.display(), nested.display()
     ));
 
-    // The value of `{name}` from a source file name is substituted into the nested dest pattern.
+    // Replica takes the value of `{name}` from each source file name and substitutes it into the nested dest pattern.
     eng.cycle(None).unwrap();
     assert_eq!(read(nested.join("humanizer/SKILL.md")).unwrap(), "no em dashes");
-    // The text file does not match `{name}.md`, so it is not a key of the job.
+    // notes.txt falls outside `{name}.md` and stays out of the job.
     assert_eq!(read(nested.join("notes.txt")), None);
 
     // Edits travel between the flat and nested names in both directions.
@@ -270,11 +270,11 @@ fn case_5_path_template_rewrite() {
     eng.cycle(None).unwrap();
     assert_eq!(read(flat.join("prose.md")).unwrap(), "write plainly, v3");
 
-    // A variable on only some sides is rejected with an error that names it.
+    // For a variable missing from some sides, the loader returns an error naming it.
     let err = load_error("jobs:\n    bad:\n      sides: { a: \"/x/{name}.md\", b: \"/y/{other}/f.md\" }\n      flow: \"a <-> b\"\n");
     assert!(err.contains("{name}") || err.contains("{other}"), "unexpected error: {err}");
 
-    // A `{name}` pattern paired with a whole folder is rejected for the same reason.
+    // For a `{name}` pattern paired with a whole folder, loading fails for the same reason.
     assert!(load("jobs:\n    bad2:\n      sides: { a: \"/x/{name}.md\", b: \"/y/\" }\n      flow: \"a <-> b\"\n").is_err());
 }
 
@@ -315,12 +315,12 @@ fn lifecycle_create_restore_and_propagate() {
     fs::remove_file(a.join("f.txt")).unwrap();
     eng3.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")), None);
-    eng3.cycle(None).unwrap();  // The key is missing everywhere now, so its records are cleared.
+    eng3.cycle(None).unwrap();  // With f.txt missing everywhere, this cycle clears its records.
     assert_eq!(read(a.join("f.txt")), None);
 }
 
 #[test]
-fn conflict_skips_without_a_rule_and_mtime_breaks_the_tie() {
+fn conflict_is_skipped_without_a_rule_and_newer_breaks_the_tie() {
     let tmp = TempDir::new().unwrap();
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "base");
@@ -329,14 +329,14 @@ fn conflict_skips_without_a_rule_and_mtime_breaks_the_tie() {
     let eng = engine(&tmp, &pair("g", &a, &b, "source <-> dest [edit]"));
     eng.cycle(None).unwrap();
 
-    // Different edits on both sides are a conflict, so the key is held and each file keeps its content.
+    // Different edits on both sides make a conflict. Replica skips the key and leaves both files as they are.
     write(a.join("f.txt"), "from a");
     write(b.join("f.txt"), "from b");
     eng.cycle(None).unwrap();
     assert_eq!(read(a.join("f.txt")).unwrap(), "from a");
     assert_eq!(read(b.join("f.txt")).unwrap(), "from b");
 
-    // With an mtime rule, the newer file wins.
+    // With a `newer` rule, the newer file wins.
     let eng2 = engine(&tmp, &format!("{}      resolve: \"source newer dest\"\n", pair("g2", &a, &b, "source <-> dest [edit]")));
     set_mtime(a.join("f.txt"), 1_000);
     set_mtime(b.join("f.txt"), 2_000);
@@ -360,14 +360,14 @@ fn unsettled_conflict_persists_while_the_rest_syncs() {
     ));
     eng.cycle(None).unwrap();
 
-    // Edits from a and c both reach d, so d is held while b takes the edit from a.
+    // Edits from a and c both reach d. Replica skips d as a conflict, while b takes the edit from a.
     write(a.join("f.txt"), "from a");
     write(c.join("f.txt"), "from c");
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "from a");
     assert_eq!(read(d.join("f.txt")).unwrap(), "base");
 
-    // The conflict at d stays on the report in later cycles, even though no file has changed.
+    // In later cycles, the conflict at d stays on the report even with no file changes.
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     let report = eng.report();
@@ -376,7 +376,7 @@ fn unsettled_conflict_persists_while_the_rest_syncs() {
     assert!(row.needs_attention());
     assert_eq!(report.jobs[0].state(false), JobState::Waiting(1));
     assert_eq!(read(d.join("f.txt")).unwrap(), "base");
-    // The conflict is reported once, when it first appears.
+    // Replica reports the conflict once, when it first appears.
     assert_eq!(count(&events, "skipped quad f.txt"), 1, "{:?}", events.lock().unwrap());
 
     // Once a and c agree, d takes their content and the conflict clears.
@@ -400,14 +400,14 @@ fn self_writes_do_not_churn() {
     eng.cycle(None).unwrap();
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
-    // Each resolved event carries its plan text. The first cycle found two identical files and only recorded them.
+    // Each synced event carries its plan text. On the first cycle, replica found two identical files and only recorded them.
     let resolved: Vec<String> = events.lock().unwrap().iter().filter(|l| l.starts_with("synced")).cloned().collect();
     assert_eq!(resolved, vec![
-        "synced g f.txt: synced: records aligned, no files changed",
+        "synced g f.txt: synced: only the records changed",
         "synced g f.txt: synced: copy source -> dest",
     ]);
 
-    // The copy at dest matches its record on later cycles, so it is left alone.
+    // On later cycles, the copy at dest matches its record and replica leaves it alone.
     let b_mtime = fs::metadata(b.join("f.txt")).unwrap().modified().unwrap();
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
@@ -417,7 +417,7 @@ fn self_writes_do_not_churn() {
 }
 
 #[test]
-fn stale_intent_is_reported_and_instance_resolves_fresh() {
+fn interrupted_plan_is_reported_and_the_key_is_synced_again() {
     let tmp = TempDir::new().unwrap();
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "v1");
@@ -429,12 +429,12 @@ fn stale_intent_is_reported_and_instance_resolves_fresh() {
     {
         let eng = build(&tmp, &db, load(&yaml).unwrap(), vec![]);
         eng.cycle(None).unwrap();
-        // An intent row with no commit and a half-written file at dest simulate a process killed mid-plan.
+        // Simulate a process killed partway through a plan: a journal row with no commit, plus a half-written file at dest.
         eng.store.write_intent("g", &Key::parse("path=f.txt"), "copy source -> dest").unwrap();
         write(b.join("f.txt"), "torn write");
     }
 
-    // A new engine reports the stale intent through its hook and clears it. The next cycle then reconciles the key from the files on disk.
+    // On startup, a new engine reports the interrupted plan through its hook and clears the journal row. Its next cycle syncs the key again from the files on disk.
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen2 = seen.clone();
     let hook: Hook = Box::new(move |e: &Event| {
@@ -448,7 +448,7 @@ fn stale_intent_is_reported_and_instance_resolves_fresh() {
     assert_eq!(cleared.len(), 1);
     assert_eq!(cleared[0].detail, "copy source -> dest");
     eng.cycle(None).unwrap();
-    // The torn write differs from its record, so it counts as an edit at dest and is copied to source.
+    // Since the torn write differs from its record, it counts as an edit at dest and travels to source.
     assert_eq!(read(a.join("f.txt")).unwrap(), "torn write");
 }
 
@@ -460,7 +460,7 @@ fn arbitrary_side_names_beyond_source_and_dest() {
     write(b.join("f.txt"), "v1");
     write(c.join("f.txt"), "v1");
 
-    // Sides can have any name, even one starting with a dollar sign. The flow lists two of them in braces.
+    // Sides can have any name, even one starting with a dollar sign. This flow lists two of them in braces.
     let eng = engine(&tmp, &format!(
         "    tri:\n      sides:\n        first: \"{}/\"\n        second: \"{}/\"\n        \"$backup\": \"{}/\"\n      flow: \"first -> {{second, $backup}} [edit]\"\n",
         a.display(), b.display(), c.display()
@@ -471,7 +471,7 @@ fn arbitrary_side_names_beyond_source_and_dest() {
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2");
     assert_eq!(read(c.join("f.txt")).unwrap(), "v2");
 
-    // The loader rejects a flow that names an undeclared side, a job with no flow, and an unknown field.
+    // Rejected configs: a flow naming an undeclared side, a job with no flow, and an unknown field.
     let rejects = |yaml: &str, needle: &str| {
         let err = load_error(yaml);
         assert!(err.contains(needle), "unexpected error: {err}");
@@ -482,7 +482,7 @@ fn arbitrary_side_names_beyond_source_and_dest() {
 }
 
 #[test]
-fn read_only_holds_writes_and_reports_the_plan() {
+fn read_only_mode_blocks_writes_and_reports_the_plan() {
     let tmp = TempDir::new().unwrap();
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "v1");
@@ -491,28 +491,28 @@ fn read_only_holds_writes_and_reports_the_plan() {
     let (eng, events) = engine_with_events(&tmp, &pair("g", &a, &b, "source <-> dest [edit]"));
     eng.cycle(None).unwrap();
 
-    // While the global read_only is closed, the plan is computed and reported, but dest keeps its old content.
+    // While read-only mode is on for every job, replica still plans and reports the change, but dest keeps its old content.
     eng.read_only.set_global(true);
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1");
-    // The held plan is reported once, even though three cycles held it.
+    // Replica reports the blocked plan once, across all three cycles.
     assert_eq!(count(&events, "blocked g f.txt"), 1, "{:?}", events.lock().unwrap());
 
-    // The report shows the held plan on the row for f.txt.
+    // In the report, the row for f.txt shows the blocked plan.
     let report = eng.report();
     let row = report.jobs[0].rows.iter().find(|r| r.key == "f.txt").unwrap();
     assert_eq!(row.plan.len(), 1);
     assert_eq!(row.plan_text, "copy source -> dest");
     assert_eq!(report.jobs[0].state(true), JobState::Blocked(1));
 
-    // After the read_only opens, the next cycle applies the held write.
+    // Once read-only mode is off, the next cycle makes the blocked write.
     eng.read_only.set_global(false);
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2");
-    // A new edit under a closed read_only is reported as held again, because the earlier hold was resolved.
+    // After read-only mode goes back on, replica reports a new edit as blocked again, since it synced the earlier plan in between.
     eng.read_only.set_global(true);
     write(a.join("f.txt"), "v2b");
     eng.cycle(None).unwrap();
@@ -522,7 +522,7 @@ fn read_only_holds_writes_and_reports_the_plan() {
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2b");
 
-    // With `read_only: true` in the configuration, the job starts with its own read_only closed.
+    // With `read_only: true` in the config, the job starts out read-only.
     let loaded = load(&format!("jobs:\n{}      read_only: true\n", pair("g", &a, &b, "source <-> dest [edit]"))).unwrap();
     assert!(loaded.jobs[0].read_only_default);
     let eng2 = build(&tmp, &tmp.path().join("state2.db"), loaded, vec![]);
@@ -530,7 +530,7 @@ fn read_only_holds_writes_and_reports_the_plan() {
     write(a.join("f.txt"), "v3");
     eng2.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2b");
-    // A read_only cycle records nothing, so source is set back to match dest before the read_only opens. The first ungated cycle then records matching files.
+    // While a job is read-only, its cycles record nothing. Before read-only mode goes off, the test sets source back to match dest. After that, the first writing cycle records matching files.
     write(a.join("f.txt"), "v2b");
     eng2.set_job_read_only("g", false);
     eng2.cycle(None).unwrap();
@@ -578,14 +578,14 @@ fn archive_keeps_overwritten_and_deleted_content() {
     assert_eq!(unique.len(), 3, "'delete me' must be stored once");
     assert_eq!(bytes as usize, "old content".len() + "new content".len() + "delete me".len());
 
-    // With a tiny cap, the older rows are evicted and only the newest row is kept.
+    // With a tiny archive.max_size, replica evicts the older rows and keeps only the newest.
     eng.blobs = Blobs { dir: dir.clone(), max_size: 1 };
     write(a.join("f.txt"), "post-cap");
     eng.cycle(None).unwrap();
     let entries = eng.store.archive_entries("g").unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(read(dir.join(hex(&entries[0].hash))).unwrap(), "final");
-    // A blob is deleted from disk when its last archive row is evicted.
+    // Once the last archive row for a blob is evicted, the blob file is deleted from disk.
     assert!(!dir.join(blake3::hash(b"old content").to_hex().to_string()).exists());
 }
 
@@ -601,7 +601,7 @@ fn overlapping_roots_are_reported_and_skipped_while_the_rest_syncs() {
 
     let flow = "source <-> dest [edit]; source -> dest [create]";
     let (eng, events) = engine_with_events(&tmp, &format!("{}{}{}", pair("g1", &a, &c, flow), pair("g2", &nested, &d, flow), pair("g3", &e, &f, flow)));
-    // The cycle succeeds. The two jobs with overlapping roots are reported and skipped while g3 syncs.
+    // Despite the overlapping roots, the cycle succeeds. Replica reports and skips g1 and g2 while g3 syncs.
     eng.cycle(None).unwrap();
     assert_eq!(read(c.join("f.txt")), None);
     assert_eq!(read(d.join("g.txt")), None);
@@ -610,7 +610,7 @@ fn overlapping_roots_are_reported_and_skipped_while_the_rest_syncs() {
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(errors.iter().all(|l| l.contains("overlapping roots")), "{errors:?}");
     assert!(errors.iter().any(|l| l.starts_with("error g1 ")) && errors.iter().any(|l| l.starts_with("error g2 ")), "{errors:?}");
-    // The report shows the error on both jobs. A second cycle emits no new error events.
+    // In the report, both jobs show the error. A second cycle emits no new error events.
     let report = eng.report();
     assert!(report.jobs[0].error.as_deref().unwrap_or("").contains("overlapping roots"));
     assert!(report.jobs[1].error.as_deref().unwrap_or("").contains("overlapping roots"));
@@ -627,7 +627,7 @@ fn literal_file_patterns_claim_one_file_not_their_folder() {
     write(conf.join("default.conf"), "server {}");
     write(lib.join("app.js"), "1");
 
-    // nginx-conf.txt goes into Desktop, which also holds the mylibrary root. A single-file side covers only its file, so the roots do not overlap and both jobs run.
+    // nginx-conf.txt goes into Desktop, the folder holding the mylibrary root as well. A single-file side covers just its own file. Both jobs run, with no overlap between their roots.
     let flow = "source <-> dest [edit]; source -> dest [create]";
     let eng = engine(&tmp, &format!(
         "    nginx:\n      sides: {{ source: \"{}/default.conf\", dest: \"{}/nginx-conf.txt\" }}\n      flow: \"{flow}\"\n{}",
@@ -645,12 +645,12 @@ fn reserved_paths_inside_a_root_are_refused() {
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "x");
     let (mut eng, events) = engine_with_events(&tmp, &pair("g", &a, &b, "source <-> dest [edit]; source -> dest [create]"));
-    // A job log inside a root is rejected, since each write to the log shows up as an edit on the next cycle.
+    // Replica rejects a job log inside a root, since each write to the log shows up as an edit on the next cycle.
     eng.reserved = vec![a.join("logs/g.log")];
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")), None);
     assert_eq!(count(&events, "error g"), 1, "{:?}", events.lock().unwrap());
-    assert!(events.lock().unwrap()[0].contains("which location itself writes"));
+    assert!(events.lock().unwrap()[0].contains("where replica keeps its own files"));
     let report = eng.report();
     assert_eq!(report.jobs[0].state(false), JobState::Error);
 }
@@ -661,7 +661,7 @@ fn profile_defaults_and_variable_expansion() {
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "hello");
 
-    // The job gets its flow and log from the default profile. The log path expands `${state}` and `${job}`.
+    // Job g takes its flow and log from the default profile. Its log path expands `${state}` and `${job}`.
     let state = tmp.path().join("live");
     let yaml = format!(
         "state: \"{}\"\nprofiles:\n    default:\n      flow: \"source <-> dest [edit]; source -> dest [create]\"\n      log: \"${{state}}/logs/${{job}}.log\"\njobs:\n    g:\n      sides: {{ source: \"{}/\", dest: \"{}/\" }}\n",
@@ -673,10 +673,10 @@ fn profile_defaults_and_variable_expansion() {
 
     let eng = build(&tmp, &loaded.settings.db_path().unwrap(), loaded, vec![]);
     eng.cycle(None).unwrap();
-    // The create edge from the profile copies the file to dest.
+    // Over the create edge from the profile, f.txt is copied to dest.
     assert_eq!(read(b.join("f.txt")).unwrap(), "hello");
 
-    // A field set on the job overrides the same field in the profile.
+    // Fields set on the job override the same fields in the profile.
     let yaml2 = "profiles:\n    default:\n      flow: \"source <-> dest [edit]\"\n      where: { path: \"*.md\" }\njobs:\n    h:\n      sides: { source: /tmp/x/, dest: /tmp/y/ }\n      where: { path: \"*.js\" }\n";
     let loaded = load(yaml2).unwrap();
     let pattern = &loaded.jobs[0].sides[0].patterns[0].pattern;
@@ -687,7 +687,7 @@ fn profile_defaults_and_variable_expansion() {
     let yaml3 = "jobs:\n    t:\n      sides: { source: \"/x/{name}.md\", dest: \"/y/{name}/SKILL.md\" }\n      flow: \"source <-> dest [edit]\"\n";
     assert!(load(yaml3).is_ok());
 
-    // Variables that refer to each other in a loop are rejected.
+    // Variables referring to each other in a loop fail to load.
     let yaml4 = "jobs:\n    g:\n      vars: { a: \"${b}\", b: \"${a}\" }\n      sides: { source: /tmp/x/, dest: /tmp/y/ }\n      flow: \"source <-> dest [edit]\"\n      log: \"${a}\"\n";
     let err = match load(yaml4) {
         Err(e) => e.root_cause().to_string(),
@@ -706,13 +706,13 @@ fn missing_recorded_root_is_not_a_mass_deletion() {
     let (eng, events) = engine_with_events(&tmp, &pair("g", &a, &b, "source <-> dest [edit delete]"));
     eng.cycle(None).unwrap();
 
-    // The whole dest folder disappears, as it does when a volume is unmounted or a root is renamed.
-    // A missing root that has records is treated as unavailable, so the deletions do not travel to source.
+    // Remove the whole dest folder, as happens when a volume is unmounted or a root is renamed.
+    // Replica treats a missing root with records as unavailable and keeps the deletions from traveling to source.
     fs::remove_dir_all(&b).unwrap();
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     assert_eq!(read(a.join("f.txt")).unwrap(), "precious");
-    // The report marks the job unavailable, with the reason and no rows. The pending event is emitted once.
+    // In the report, the job is unavailable, with the reason and no rows. Replica emits the waiting event once.
     let report = eng.report();
     assert!(report.jobs[0].unavailable.as_deref().unwrap_or("").contains("folder is missing"));
     assert!(report.jobs[0].rows.is_empty());
@@ -736,7 +736,7 @@ fn markers_bracket_creates_and_deletes() {
 
     let eng = engine(&tmp, &pair("g", &a, &b, "source <-> dest [edit]; source -> dest [create delete]"));
 
-    // A create and a delete each put a marker beside the target file and remove it when the plan commits.
+    // Before a create or a delete, replica puts a marker beside the target file. It removes the marker once the plan commits.
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1");
     assert_eq!(read(b.join("f.txt.replica.tmp")), None);
@@ -746,8 +746,8 @@ fn markers_bracket_creates_and_deletes() {
     assert_eq!(read(b.join("f.txt")), None);
     assert_eq!(read(b.join("f.txt.replica.tmp")), None);
 
-    // The walk skips a marker left behind by a crash, so the marker does not become a key.
-    write(b.join("g.txt.replica.tmp"), "service: location\nop: create\n");
+    // Replica skips markers left behind by a crash when it scans a folder. They stay out of the job's keys.
+    write(b.join("g.txt.replica.tmp"), "service: replica\nop: create\n");
     eng.cycle(None).unwrap();
     assert_eq!(read(a.join("g.txt.replica.tmp")), None);
     assert!(eng.report().jobs[0].rows.iter().all(|r| !r.key.contains("replica.tmp")));
@@ -765,7 +765,7 @@ fn narrowed_pattern_drops_recorded_files_it_no_longer_covers() {
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("notes.md")).unwrap(), "md v1");
 
-    // The same job is narrowed to *.js. notes.md still has records, but it no longer matches.
+    // Narrow the same job to *.js. notes.md still has records but no longer matches.
     let eng2 = engine(&tmp, &format!("{}      where: {{ path: \"*.js\" }}\n", pair("g", &a, &b, flow)));
     write(a.join("notes.md"), "md v2");
     write(a.join("app.js"), "js v2");
@@ -783,7 +783,7 @@ fn pattern_depth_still_finds_files_in_named_subfolders() {
     write(a.join("docs/sub/deeper.md"), "deeper");
     write(a.join("top.md"), "top");
 
-    // The constraint `docs/*.md` matches only files directly inside docs, so top.md and docs/sub/deeper.md are not copied.
+    // `docs/*.md` matches files directly inside docs and nothing deeper. top.md and docs/sub/deeper.md stay behind.
     let eng = engine(&tmp, &format!("{}      where: {{ path: \"docs/*.md\" }}\n", pair("g", &a, &b, "source <-> dest [edit]; source -> dest [create]")));
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("docs/guide.md")).unwrap(), "deep");
@@ -807,7 +807,7 @@ fn new_files_take_the_donor_mode_and_overwrites_keep_the_destination_mode() {
     assert_eq!(mode(&b.join("secret.txt")), 0o600);
     assert_eq!(mode(&b.join("run.sh")), 0o755);
 
-    // An overwrite keeps whatever mode the destination had, as cp does.
+    // Like cp, an overwrite keeps the mode the destination already had.
     fs::set_permissions(b.join("run.sh"), fs::Permissions::from_mode(0o640)).unwrap();
     write(a.join("run.sh"), "#!/bin/sh\necho v2");
     eng.cycle(None).unwrap();
@@ -825,14 +825,14 @@ fn an_edit_made_while_the_peer_is_unreadable_is_delivered_once_the_peer_returns(
     eng.cycle(None).unwrap();
     let seeded = count(&events, "synced");
 
-    // dest/f.txt is replaced by a directory, so dest is unreadable. The edit at source waits and keeps its old recorded.
+    // Replace dest/f.txt with a directory to make dest unreadable. Meanwhile, the edit at source waits with its old record unchanged.
     fs::remove_file(b.join("f.txt")).unwrap();
     fs::create_dir_all(b.join("f.txt")).unwrap();
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     assert!(events.lock().unwrap().iter().any(|l| l.contains("waiting on dest: unreadable")), "{:?}", events.lock().unwrap());
-    assert_eq!(count(&events, "synced"), seeded, "nothing resolves while the peer is unreadable: {:?}", events.lock().unwrap());
+    assert_eq!(count(&events, "synced"), seeded, "no key syncs while the peer is unreadable: {:?}", events.lock().unwrap());
 
     // When the directory is replaced by the old file, the waiting edit is copied to it.
     fs::remove_dir(b.join("f.txt")).unwrap();
@@ -855,7 +855,7 @@ fn an_edit_at_the_recovered_peer_conflicts_with_the_edit_made_while_it_was_unrea
     fs::create_dir_all(b.join("f.txt")).unwrap();
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
-    // dest comes back with its own edit. Both sides changed since their records, so the key is held as a conflict.
+    // dest comes back with its own edit. Both sides changed since their records. Replica skips the key as a conflict.
     fs::remove_dir(b.join("f.txt")).unwrap();
     write(b.join("f.txt"), "v1-edited");
     eng.cycle(None).unwrap();
@@ -878,7 +878,7 @@ fn a_deletion_made_while_the_peer_is_unreadable_still_propagates_later() {
     fs::create_dir_all(b.join("f.txt")).unwrap();
     fs::remove_file(a.join("f.txt")).unwrap();
     eng.cycle(None).unwrap();
-    // The record at source still has the file, so the deletion is still pending when dest is readable again.
+    // At source, the record still lists the file. Once dest is readable again, the deletion is still waiting and goes through.
     fs::remove_dir(b.join("f.txt")).unwrap();
     write(b.join("f.txt"), "v1");
     eng.cycle(None).unwrap();
@@ -901,7 +901,7 @@ fn records_outside_a_narrowed_pattern_are_forgotten() {
     let eng2 = engine(&tmp, &format!("{}      where: {{ path: \"*.js\" }}\n", pair("g", &a, &b, flow)));
     eng2.cycle(None).unwrap();
     assert!(eng2.store.records_for("g").unwrap().get(&Key::parse("path=notes.md").canonical()).is_none());
-    // While the job is narrowed, notes.md is deleted on both sides and recreated at source. The old records are gone, so after the job is widened again, the missing copy at dest does not count as a deletion.
+    // While the job is narrowed, notes.md is deleted on both sides and recreated at source. With the old records gone, the file at source counts as new once the job is widened again. It is then copied to dest.
     fs::remove_file(a.join("notes.md")).unwrap();
     fs::remove_file(b.join("notes.md")).unwrap();
     write(a.join("notes.md"), "md v2");
@@ -914,7 +914,7 @@ fn records_outside_a_narrowed_pattern_are_forgotten() {
 
 #[test]
 fn a_variable_on_one_side_against_a_literal_file_is_rejected_at_load() {
-    // The `{path}` variable appears only on source, because dest is a single file. The error suggests a split entry or a matching variable.
+    // In this config, `{path}` appears only on source, since dest is a single file. Loading fails with an error suggesting a split entry or a matching variable.
     let err = load_error("jobs:\n    fx:\n      sides: { source: /conf.d/, dest: /Desktop/x.txt }\n      where: { path: \"*.conf\" }\n      flow: \"source <-> dest [edit]; source -> dest [create]\"\n");
     assert!(err.contains("split"), "unexpected error: {err}");
     assert!(err.contains("{path}"), "unexpected error: {err}");
@@ -934,7 +934,7 @@ fn a_failed_write_is_an_error_with_context_and_leaves_no_journal_behind() {
     let (eng, events) = engine_with_events(&tmp, &pair("g", &a, &b, "source <-> dest [edit]"));
     eng.cycle(None).unwrap();
 
-    // The dest folder is read-only, so the temporary file cannot be created.
+    // Take write permission away from the dest folder. Replica then fails to create the temporary file.
     fs::set_permissions(&b, fs::Permissions::from_mode(0o500)).unwrap();
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
@@ -942,8 +942,8 @@ fn a_failed_write_is_an_error_with_context_and_leaves_no_journal_behind() {
     let errors: Vec<String> = events.lock().unwrap().iter().filter(|l| l.starts_with("error g f.txt")).cloned().collect();
     assert_eq!(errors.len(), 1, "{:?}", events.lock().unwrap());
     assert!(errors[0].contains("creating temp file") && errors[0].contains("f.txt"), "{}", errors[0]);
-    // After the failure, the intent row is cleared, no marker is left, and the records are unchanged. The next cycle then retries the write.
-    assert!(eng.store.stale_intents().unwrap().is_empty());
+    // After the failure, the journal row is cleared, no marker is left, and the records are unchanged. On the next cycle, replica retries the write.
+    assert!(eng.store.unfinished_intents().unwrap().is_empty());
     assert!(fs::read_dir(&b).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("replica")));
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1");
     eng.cycle(None).unwrap();

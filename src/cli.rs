@@ -1,4 +1,4 @@
-//! The command line. This module parses the subcommands with their arguments and carries out all of them except run. Check, explain, plan, and forget work without a running daemon. Status, history, and the control commands talk to the running daemon over its dashboard port.
+//! Command-line parsing, plus the code for most subcommands. Check, explain, plan, and forget need no running replica. Status, history, and the control commands talk to the running replica over its dashboard port.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -27,29 +27,33 @@ Start and stop:
 
 While it runs:
     sync                       sync every job now
-    pause                      stop syncing until you resume
+    pause                      stop syncing until you run resume
     resume                     start syncing again
-    read-only on|off [JOB]     stop or allow changes to files, for every job or for one
-    history JOB [--json]       list the saved earlier versions of a job's files
+    read-only on|off [JOB]     turn read-only mode on or off for all jobs, or for JOB alone
+    history JOB [--json]       list the archived versions of a job's files
 
 Config:
     check                      check the config for mistakes
     explain [JOB]              show each job as replica reads it from the config
     plan [JOB]                 show what the next sync would do, without changing anything
-    forget JOB LOCATION        clear what replica remembers about a location you replaced
-    run [--once] [--read-only] run in this terminal instead of in the background
+
+Other:
+    forget JOB LOCATION        delete the records of a location after you replace its folder
+    run                        run replica in this terminal instead of in the background
 
 Options:
     --config PATH              use this config file instead of ~/.config/replica/config.yaml
-    --port N                   reach the running replica on this port instead of the one in the config
-    --help, --version";
+    --port N                   connect to the running replica on port N instead of the dashboard port in the config
+    --once                     with run: sync once, then exit
+    --read-only                with run: start with read-only mode on
+    --help, --version          show this help, or the version number";
 
-/// The config file used when no --config is given.
+/// Default config file, used when --config is absent.
 pub fn default_config() -> PathBuf {
     path_arg("~/.config/replica/config.yaml")
 }
 
-/// A parsed command line.
+/// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Run { config: PathBuf, once: bool, read_only: bool },
@@ -68,7 +72,7 @@ pub enum Command {
     Version,
 }
 
-/// How to reach the running daemon: on a port given directly, or on the dashboard port that a config file sets.
+/// Port for talking to the running replica: a number from --port, or the dashboard port set in a config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Port {
     Number(u16),
@@ -76,13 +80,13 @@ pub enum Port {
 }
 
 impl Port {
-    /// The port number. If a config path was given instead, the file is loaded and must set a dashboard port.
+    /// Get the port number. For a config path, load the file and take its dashboard port.
     pub fn resolve(&self) -> Result<u16> {
         match self {
             Port::Number(n) => Ok(*n),
             Port::FromConfig(path) => {
                 let loaded = config::load_file(path)?;
-                loaded.settings.dashboard.map(|d| d.port).with_context(|| format!("{} sets no dashboard port, so replica cannot be reached. Add a dashboard section or pass --port", path.display()))
+                loaded.settings.dashboard.map(|d| d.port).with_context(|| format!("{} sets no dashboard port. Add a dashboard section with a port, such as `dashboard: {{ port: 18516 }}`, or pass --port", path.display()))
             }
         }
     }
@@ -165,7 +169,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
         }
         "forget" => {
             extra(2)?;
-            let [job, location] = positional.as_slice() else { bail!("forget needs a job name and a location name\n{USAGE}") };
+            let [job, location] = positional.as_slice() else { bail!("forget needs a job name and a location id, as explain shows it in brackets\n{USAGE}") };
             Command::Forget { config, job: job.clone(), location: location.clone() }
         }
         other => bail!("unknown command {other:?}\n{USAGE}"),
@@ -184,7 +188,7 @@ pub fn load_checked(path: &Path) -> Result<(Loaded, Vec<String>)> {
     Ok((loaded, problems.into_iter().map(|p| p.message).collect()))
 }
 
-/// The check subcommand. Prints each problem to standard error and returns exit status 1 if there were any, otherwise 0.
+/// Run the check subcommand. Print each problem to standard error, and return exit status 1 if there were problems, or 0 if there were none.
 pub fn check(path: &Path) -> Result<i32> {
     let (loaded, problems) = load_checked(path)?;
     for p in &problems {
@@ -211,25 +215,25 @@ fn select<'a>(loaded: &'a Loaded, job: Option<&str>) -> Result<Vec<&'a engine::J
     }
 }
 
-/// The explain subcommand. Returns the text describing how each job resolved, with its profiles, variables, patterns, locations, and flow.
+/// Run the explain subcommand. Return a description of each job as loaded, with its profiles, variables, patterns, locations, and flow.
 pub fn explain(path: &Path, job: Option<&str>) -> Result<String> {
     let loaded = config::load_file(path)?;
     let mut out = String::new();
     let s = &loaded.settings;
     out.push_str(&format!("config: {}\n", path.display()));
-    out.push_str(&format!("state: {}\n", s.state.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(none; run needs one)".into())));
-    out.push_str(&format!("interval: {:?}, watch: {}, watch_delay: {:?}, read_only at start: {}\n", s.interval, s.watch, s.watch_delay, s.read_only));
+    out.push_str(&format!("state: {}\n", s.state.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(not set, but run needs one)".into())));
+    out.push_str(&format!("interval: {:?}, watch: {}, watch_delay: {:?}, read_only: {}\n", s.interval, s.watch, s.watch_delay, s.read_only));
     if !s.ignore.is_empty() {
         out.push_str(&format!("ignore: {}\n", s.ignore.join(", ")));
     }
     for job in select(&loaded, job)? {
         out.push('\n');
         out.push_str(&format!("job {}\n", job.name));
-        if let Some(prov) = loaded.origin.get(&job.name) {
-            if !prov.profiles.is_empty() {
-                out.push_str(&format!("    profiles: {}\n", prov.profiles.join(", ")));
+        if let Some(origin_of) = loaded.origin.get(&job.name) {
+            if !origin_of.profiles.is_empty() {
+                out.push_str(&format!("    profiles: {}\n", origin_of.profiles.join(", ")));
             }
-            for (k, v) in &prov.vars {
+            for (k, v) in &origin_of.vars {
                 out.push_str(&format!("    ${{{k}}} = {v}\n"));
             }
         }
@@ -268,7 +272,7 @@ pub fn explain(path: &Path, job: Option<&str>) -> Result<String> {
             out.push_str(&format!("    {} travels: {}\n", kind.word(), parts.join("; ")));
         }
         if job.policy.resolve.is_empty() {
-            out.push_str("    resolve: (none; conflicts wait)\n");
+            out.push_str("    resolve: (no rules: replica skips conflicting files)\n");
         } else {
             out.push_str(&format!("    resolve: {}\n", job.policy.resolve.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; ")));
         }
@@ -284,14 +288,14 @@ pub fn explain(path: &Path, job: Option<&str>) -> Result<String> {
         if let Some(log) = &job.log {
             out.push_str(&format!("    log: {}\n", log.display()));
         }
-        out.push_str(&format!("    copy_times: {}, watch: {}, read_only at start: {}\n", job.copy_times, job.watch, job.read_only_default));
+        out.push_str(&format!("    copy_times: {}, watch: {}, read_only: {}\n", job.copy_times, job.watch, job.read_only_default));
     }
     Ok(out)
 }
 
-/// Open an engine over the configured state folder for plan and forget. It does not take the daemon's lock.
+/// Open an engine over the configured state folder, for plan and forget. Unlike `run`, it takes no lock on the state folder.
 fn open_engine(loaded: Loaded) -> Result<Engine> {
-    let state = loaded.settings.state.clone().context("the config needs a top-level state directory")?;
+    let state = loaded.settings.state.clone().context("the config sets no state folder. Add a top-level state entry with the folder for replica's database and logs")?;
     let store = Store::open(&state.join("state.db"))?;
     let blobs = Blobs { dir: state.join("blobs"), max_size: loaded.settings.archive_max_size };
     let mut eng = Engine::new(store, blobs, Box::new(Local), loaded.jobs, Vec::new(), state.clone());
@@ -299,7 +303,7 @@ fn open_engine(loaded: Loaded) -> Result<Engine> {
     Ok(eng)
 }
 
-/// The plan subcommand. Returns the text listing the pending operations of each job, taken from the engine's report. Nothing is applied.
+/// Run the plan subcommand. Return the waiting operations of each job, as listed in the engine's report, without applying any of them.
 pub fn plan(path: &Path, job: Option<&str>) -> Result<String> {
     let loaded = config::load_file(path)?;
     let only: Option<BTreeSet<String>> = job.map(|r| BTreeSet::from([r.to_owned()]));
@@ -338,7 +342,7 @@ pub fn plan(path: &Path, job: Option<&str>) -> Result<String> {
     Ok(out)
 }
 
-/// The forget subcommand: drop the stored records of a single location.
+/// Run the forget subcommand: delete the stored records of a location.
 pub fn forget(path: &Path, job: &str, location: &str) -> Result<String> {
     let loaded = config::load_file(path)?;
     select(&loaded, Some(job))?;
@@ -351,7 +355,7 @@ pub fn forget(path: &Path, job: &str, location: &str) -> Result<String> {
     Ok(format!("forgot {} of {job}/{location}", crate::dashboard::plural(n, "record")))
 }
 
-/// Send a request to the daemon and return the status code with the body.
+/// Send an HTTP request to the running replica, and return the status code and the body.
 fn request(port: u16, method: &str, path: &str) -> Result<(u16, String)> {
     let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).with_context(|| format!("replica is not running, since nothing answers on port {port}. Run `replica start` to start it"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -363,7 +367,7 @@ fn request(port: u16, method: &str, path: &str) -> Result<(u16, String)> {
     Ok((status, body.to_owned()))
 }
 
-/// Post to a control route such as /pause, and fail if the daemon refuses it.
+/// Post to a control route such as /pause. Fail if replica refuses the request.
 pub fn control(port: &Port, path: &str) -> Result<String> {
     let port = port.resolve()?;
     let (status, body) = request(port, "POST", path)?;
@@ -373,7 +377,7 @@ pub fn control(port: &Port, path: &str) -> Result<String> {
     Ok(format!("ok: {path}"))
 }
 
-/// Fetch status.json from the daemon, raw with --json or summarized for the terminal.
+/// Fetch status.json from the running replica. Return it raw with --json, or as a summary for the terminal.
 pub fn status(port: &Port, json: bool) -> Result<String> {
     let port = port.resolve()?;
     let (status, body) = request(port, "GET", "/status.json")?;
@@ -383,7 +387,7 @@ pub fn status(port: &Port, json: bool) -> Result<String> {
     if json {
         return Ok(body);
     }
-    // Read the fields by string search. Their names are known and their values are plain, so a JSON parser is not needed.
+    // Find the fields with plain string search. With fixed names and simple values, the fields need no JSON parser.
     let field = |name: &str| -> String {
         let needle = format!("\"{name}\":");
         body.find(&needle).map(|i| {
@@ -394,7 +398,8 @@ pub fn status(port: &Port, json: bool) -> Result<String> {
     };
     let mode = if field("read_only") == "true" { "read-only" } else { "writing files" };
     let mut out = format!("replica {} is {} (pid {}), {mode}. {} waiting, {} blocked.\n", field("version"), field("state"), field("pid"), field("waiting"), field("blocked"));
-    out.push_str(&format!("{} syncs, {} file operations, {} errors since it started.\n", field("cycles"), field("ops_applied"), field("errors")));
+    let count = |name: &str, noun: &str| crate::dashboard::plural(field(name).parse().unwrap_or(0), noun);
+    out.push_str(&format!("{}, {}, and {} since it started.\n", count("cycles", "sync"), count("ops_applied", "file operation"), count("errors", "error")));
     if let Some(start) = body.find("\"jobs\":[") {
         for item in body[start..].split("{\"name\":").skip(1) {
             let name = item.split('"').nth(1).unwrap_or("?");
@@ -405,7 +410,7 @@ pub fn status(port: &Port, json: bool) -> Result<String> {
     Ok(out)
 }
 
-/// Fetch the archived revisions of a job, raw with --json or as a line per revision.
+/// Fetch the archived versions of a job's files. Return them raw with --json, or with a line per version.
 pub fn history(port: &Port, job: &str, json: bool) -> Result<String> {
     let port = port.resolve()?;
     let path = format!("/history?job={}&json=1", crate::dashboard::http::url_encode(job));
@@ -423,7 +428,7 @@ pub fn history(port: &Port, job: &str, json: bool) -> Result<String> {
         let reason = item.split("\"reason\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
         let hash = item.split("\"hash\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
         let available = item.contains("\"available\":true");
-        out.push_str(&format!("{key} at {location}: {reason}, {}{}\n", &hash[..hash.len().min(8)], if available { "" } else { " (evicted)" }));
+        out.push_str(&format!("{key} at {location}: {reason}, {}{}\n", &hash[..hash.len().min(8)], if available { "" } else { " (no longer in the archive)" }));
     }
     if out.is_empty() {
         out.push_str("nothing archived\n");
@@ -431,7 +436,7 @@ pub fn history(port: &Port, job: &str, json: bool) -> Result<String> {
     Ok(out)
 }
 
-/// A directory check on the local disk, for the explain output.
+/// Directory check on the local disk, for the explain output.
 trait DirCheck {
     fn is_dir_path(&self, p: &Path) -> bool;
 }

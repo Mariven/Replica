@@ -1,4 +1,4 @@
-//! The body of `status.json`. It holds the process state, whether every job is read-only, the counters, the timing, the watch state, and an entry for each job.
+//! Build the body of `status.json`. It holds the process state, whether every job is read-only, the counters, the timing, the watch state, and an entry for each job.
 
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;

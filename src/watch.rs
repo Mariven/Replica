@@ -1,4 +1,4 @@
-//! Filesystem change notifications for the main loop. The watcher sends a notice for each change under a watched root, and the main loop marks the notice's jobs dirty so it can run a cycle over them before the next scheduled one. Scheduled cycles still scan everything, so they catch any change the watcher misses.
+//! Filesystem change notifications for the main loop. For each change under a watched root, the watcher sends a notice. On receipt, the main loop marks the jobs in the notice as dirty and syncs them early, ahead of the next scheduled cycle. Scheduled cycles still scan all files. Those scans catch any change the watcher missed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,21 +12,21 @@ use crate::engine::Job;
 use crate::disk::Disk;
 use crate::side::Location;
 
-/// A message from the watcher to the main loop.
+/// Message from the watcher to the main loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
-    /// A path under a watched root changed. `jobs` lists the jobs whose roots contain it.
+    /// Change to a path under a watched root. `jobs` lists the jobs with a root that contains the path.
     Changed { jobs: Vec<String>, path: PathBuf },
 }
 
-/// Each watched root, with the names of the jobs it belongs to.
+/// Watched roots, each with the names of the jobs it belongs to.
 #[derive(Default)]
 struct Roots {
     by_root: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl Roots {
-    /// The jobs with a root that contains the path, sorted by name.
+    /// Names of the jobs with a root that contains the path, in sorted order.
     fn jobs_for(&self, path: &Path) -> Vec<String> {
         let mut out = BTreeSet::new();
         for (root, jobs) in &self.by_root {
@@ -38,14 +38,14 @@ impl Roots {
     }
 }
 
-/// A running watcher for the jobs that have `watch` on.
+/// Running watcher for the jobs with `watch` turned on.
 pub struct Watch {
     _watcher: RecommendedWatcher,
     roots: Arc<Mutex<Roots>>,
 }
 
 impl Watch {
-    /// Start watching the jobs that have `watch` on. The watcher registers the root of each location, and for a fan-out side the folder where new locations appear. Each change under those roots sends a notice on `tx`.
+    /// Start watching the jobs with `watch` turned on. Replica registers the root of each location. For a split side it also registers the folder where new locations appear. For each change under those roots, the watcher sends a notice on `tx`.
     pub fn start(jobs: &[Job], disk: &dyn Disk, tx: Sender<Notice>) -> Result<Watch> {
         let roots = Arc::new(Mutex::new(Roots::default()));
         let shared = roots.clone();
@@ -68,7 +68,7 @@ impl Watch {
             for root in watch_roots(job, disk) {
                 roots.lock().unwrap().by_root.entry(root.clone()).or_default().insert(job.name.clone());
                 if registered.insert(root.clone()) && disk.is_dir(&root) {
-                    // A root that does not exist yet is not registered, so only scheduled cycles find changes under it once it appears.
+                    // Register a root only once its folder exists. Until then, scheduled cycles pick up any changes under it.
                     if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
                         eprintln!("watch: cannot watch {}: {e}", root.display());
                     }
@@ -78,13 +78,13 @@ impl Watch {
         Ok(Watch { _watcher: watcher, roots })
     }
 
-    /// The watched roots, for the status output.
+    /// List the watched roots for the status output.
     pub fn roots(&self) -> Vec<PathBuf> {
         self.roots.lock().unwrap().by_root.keys().cloned().collect()
     }
 }
 
-/// The folders to watch for a job: the root of each location and of each side pattern. For a fan-out side, the pattern root is the folder where new locations appear.
+/// Folders to watch for a job: the root of each location and of each side pattern. On a split side, the pattern root is the folder where new locations appear.
 pub fn watch_roots(job: &Job, disk: &dyn Disk) -> Vec<PathBuf> {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
     for side in &job.sides {

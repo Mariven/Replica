@@ -1,7 +1,12 @@
-//! The content-addressed blob store beside the state database.
+//! Content-addressed blob store beside the state database.
 //!
-//! It holds copies of overwritten and deleted files, the content staged for each write in a plan, and the output of transforms. Each blob is a file named by the hex of its BLAKE3 hash. New content is written to a temporary file and renamed into place, so after a crash any blob under its final name is complete.
-//! The store keeps only bytes, filed under their hashes. The `archive` table of the state database records where each archived revision came from.
+//! Blobs in the store hold:
+//! - copies of overwritten and deleted files
+//! - the content staged for each write in a plan
+//! - the output of transforms
+//!
+//! Blob files take their names from the hex of their BLAKE3 hash. New content goes to a temporary file first and is renamed into place afterward. After a crash, any blob under its final name is complete.
+//! Blob files contain bytes alone. For each archived revision, the `archive` table in the state database records its origin.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -12,14 +17,14 @@ use anyhow::{Context, Result};
 use crate::observe::{Hash, from_hex, hex};
 use crate::store::Store;
 
-/// The blob directory and the size cap for archived revisions. Old revisions are evicted when the archive grows past the cap.
+/// Blob directory and the size limit for archived revisions. When the archive grows past `max_size`, `evict` removes old revisions.
 #[derive(Clone, Debug)]
 pub struct Blobs {
     pub dir: PathBuf,
     pub max_size: u64,
 }
 
-/// A reader wrapper that hashes and counts the bytes read through it.
+/// Reader wrapper for hashing and counting the bytes read through it.
 struct Counting<'a, R: Read> {
     inner: R,
     hasher: &'a mut blake3::Hasher,
@@ -41,9 +46,9 @@ impl Blobs {
         self.dir.join(hex(hash))
     }
 
-    /// Path of the blob for a hex digest. Only a well-formed digest is accepted, so a dashboard request cannot point outside the blob directory.
+    /// Path of the blob for a hex digest. A malformed digest is an error. With this check, a dashboard request stays inside the blob directory.
     pub fn path_for_hex(&self, digest: &str) -> Result<PathBuf> {
-        let hash = from_hex(digest).with_context(|| format!("not a content hash: {digest:?}"))?;
+        let hash = from_hex(digest).with_context(|| format!("invalid content hash: {digest:?}"))?;
         Ok(self.path(&hash))
     }
 
@@ -57,14 +62,14 @@ impl Blobs {
         fs::File::open(self.path(hash)).with_context(|| format!("blob {}", hex(hash)))
     }
 
-    /// Copy content into the store and return its hash and size. If a blob with that hash already exists, the existing blob is kept and the new copy is discarded.
+    /// Copy content into the store and return its hash and size. When a blob with that hash already exists, the new copy is discarded in favor of the existing blob.
     pub fn stage(&self, content: &mut dyn Read) -> Result<(Hash, u64)> {
         fs::create_dir_all(&self.dir).with_context(|| format!("creating blob dir {}", self.dir.display()))?;
-        // The hash is unknown until all the bytes are read, so they are written to a temporary file with a unique name first.
+        // Until all the bytes are read, the hash is unknown. Write them first to a temporary file with a unique name.
         let tmp = self.dir.join(format!(".staging-{}-{}", std::process::id(), unique_suffix()));
         let mut hasher = blake3::Hasher::new();
         let (hash, size) = {
-            // Blobs may hold private content, so only the owner can read the file.
+            // Blobs may hold private content. Mode 0o600 limits reading to the owner.
             let mut f = {
                 use std::os::unix::fs::OpenOptionsExt;
                 fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("creating staging file {}", tmp.display()))?
@@ -107,7 +112,7 @@ impl Blobs {
         Ok(())
     }
 
-    /// Evict archived revisions until their total size fits under the cap. The oldest row of the job with the most archived bytes is deleted first, along with its blob if no other row refers to it. Row `keep` is exempt, so the caller can protect the revision it has just archived.
+    /// Evict archived revisions until their total size fits within `max_size`. Start with the oldest row of the job with the most archived bytes. Delete its blob as well when no other row refers to it. Row `keep` is exempt, to let the caller protect a freshly archived revision.
     pub fn evict(&self, store: &Store, keep: i64) -> Result<()> {
         while store.archive_unique_bytes()? > self.max_size {
             let Some(job) = store.archive_largest_job(keep)? else { break };
@@ -129,7 +134,7 @@ impl Blobs {
     }
 }
 
-/// A number unique within the process, so that concurrent calls to `stage` use different temporary files.
+/// Number unique within the process. Concurrent calls to `stage` use it to pick different temporary files.
 fn unique_suffix() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

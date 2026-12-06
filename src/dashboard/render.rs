@@ -1,4 +1,4 @@
-//! HTML for the dashboard pages. From top to bottom, the main page has the header, the status strip, any unfinished operations, a section for each job, and the activity list.
+//! Build the HTML for the dashboard pages. From top to bottom, the main page shows the header, the status strip, any interrupted plans, a section for each job, and the activity list.
 
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -18,17 +18,17 @@ use super::{Runtime, Snapshot, fmt_ago, fmt_clock, fmt_dur, fmt_size, fmt_stamp,
 pub const CSS: &str = include_str!("style.css");
 pub const FAVICON: &str = include_str!("favicon.svg");
 
-const HEAD: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>location</title>\
+const HEAD: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Replica</title>\
     <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-    <link job=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\
-    <link job=\"stylesheet\" href=\"/style.css\">";
+    <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\
+    <link rel=\"stylesheet\" href=\"/style.css\">";
 
-/// Rows shown in a job's table before it is cut off. Pending rows and rows in sync each get this many.
+/// Rows shown in a job's table before the rest are hidden. Rows waiting for a sync and rows in sync each get this many.
 const ROW_CAP: usize = 50;
-/// Archived versions shown on the history page before it is cut off.
+/// Archived versions shown on the history page before the rest are hidden.
 const HISTORY_CAP: usize = 100;
 
-/// The inputs to the main page.
+/// Inputs for building the main page.
 pub struct PageData<'a> {
     pub snap: &'a Snapshot,
     /// True if a cycle is running and the snapshot is from the end of the previous one.
@@ -37,7 +37,7 @@ pub struct PageData<'a> {
     pub rt: &'a Runtime,
     pub dash: &'a DashboardConfig,
     pub blobs: &'a Blobs,
-    /// The job to show in full, from `?job=<name>&all=1`.
+    /// Job to show in full, taken from `?job=<name>&all=1`.
     pub show_all: Option<String>,
 }
 
@@ -46,12 +46,12 @@ fn page(head_extra: &str, body: &str) -> String {
     format!("{HEAD}{head_extra}</head><body>{body}</body></html>")
 }
 
-/// A tag, colored by its CSS class.
+/// Wrap text in a tag span, colored by its CSS class.
 fn tag(class: &str, text: &str) -> String {
     format!("<span class=\"tag {class}\">{}</span>", esc(text))
 }
 
-/// A form with a single button that posts to `action`. If `confirm` is given, the browser asks for confirmation first.
+/// Build a form with a single button posting to `action`. With `confirm`, the browser asks the user to confirm first.
 fn button(action: &str, label: &str, class: &str, title: &str, confirm: Option<&str>) -> String {
     let onsubmit = confirm.map(|c| format!(" onsubmit=\"return confirm('{}')\"", esc(c))).unwrap_or_default();
     let class_attr = if class.is_empty() { String::new() } else { format!(" class=\"{class}\"") };
@@ -68,7 +68,7 @@ fn tone_class(t: Tone) -> &'static str {
     }
 }
 
-/// The switch between writing and read-only mode, for one job or for every job if `job` is None. The current mode shows as a highlighted label, and the other mode is a button that switches to it. With `disabled_note`, the switch does nothing and shows the note on hover.
+/// Build the switch between writing and read-only mode, for one job or for every job if `job` is None. It highlights the current mode as a label and shows the other mode as a button for switching to it. With `disabled_note`, the switch does nothing and shows the note on hover.
 fn read_only_switch(job: Option<&str>, read_only: bool, disabled_note: Option<&str>) -> String {
     let target = |to: &str| match job {
         Some(job) => format!("/read-only?job={}&to={to}", url_encode(job)),
@@ -104,7 +104,7 @@ fn state_tag(state: &JobState) -> String {
     }
 }
 
-/// Tags for the counts of waiting and blocked rows, or the state tag when both counts are zero.
+/// Build tags for the counts of waiting and blocked rows. When both counts are zero, fall back to the state tag.
 fn count_tags(waiting: usize, blocked: usize, fallback: &JobState) -> String {
     let mut parts = Vec::new();
     if waiting > 0 {
@@ -116,7 +116,7 @@ fn count_tags(waiting: usize, blocked: usize, fallback: &JobState) -> String {
     if parts.is_empty() { state_tag(fallback) } else { parts.join(" ") }
 }
 
-/// The header with the process controls.
+/// Build the page header with the process controls.
 fn header(rt: &Runtime, all_read_only: bool) -> String {
     let paused = rt.paused.load(Ordering::Relaxed);
     let pause = if paused { button("/resume", "resume", "", "Start syncing again, beginning with a sync now.", None) } else { button("/pause", "pause", "", "Stop syncing until you resume. The dashboard keeps working.", None) };
@@ -133,12 +133,12 @@ fn header(rt: &Runtime, all_read_only: bool) -> String {
     )
 }
 
-/// A cell of the status strip.
+/// Build a cell of the status strip.
 fn stat(label: &str, value: String) -> String {
     format!("<div class=\"stat\"><div class=\"stat-label\">{label}</div><div class=\"stat-value\">{value}</div></div>")
 }
 
-/// The status strip below the header. It has cells for the process, the configuration path, the database, sync timing, the watch state, this run's counters, the archive, and the overall state.
+/// Build the status strip below the header. It has cells for the process, the configuration path, the database, sync timing, the watch state, this run's counters, the archive, and the overall state.
 fn status_strip(v: &PageData, states: &[JobState]) -> String {
     let (rt, report) = (v.rt, &v.snap.report);
     let now = SystemTime::now();
@@ -157,7 +157,7 @@ fn status_strip(v: &PageData, states: &[JobState]) -> String {
     h.push_str(&stat("Configuration", esc(&tilde(&rt.config_path))));
     let db_detail = match &v.snap.db_stats {
         Ok((records, intents)) => {
-            let note = if *intents > 0 { format!(", <span class=\"bad\">{}</span>", plural(*intents as usize, "unfinished intent")) } else { String::new() };
+            let note = if *intents > 0 { format!(", <span class=\"bad\">{}</span>", plural(*intents as usize, "interrupted plan")) } else { String::new() };
             format!("{db_size}, {}{note}", plural(*records as usize, "record"))
         }
         Err(e) => format!("<span class=\"bad\">unreadable: {}</span>", esc(e)),
@@ -165,7 +165,7 @@ fn status_strip(v: &PageData, states: &[JobState]) -> String {
     h.push_str(&stat("Database", format!("{}, {db_detail}", esc(&tilde(&db_path)))));
     h.push_str(&stat("Last sync", match last {
         Some((at, took)) => format!("{}, took {}", fmt_clock(at), fmt_dur(took)),
-        None => "not yet".into(),
+        None => "none yet".into(),
     }));
     h.push_str(&stat("Next sync", match next {
         Some(at) if !paused => format!("{} <span class=\"text-medium\">(in {})</span>", fmt_clock(at), at.duration_since(now).map(fmt_dur).unwrap_or_else(|_| "0s".into())),
@@ -175,7 +175,7 @@ fn status_strip(v: &PageData, states: &[JobState]) -> String {
         let dirty = rt.dirty.lock().unwrap();
         if dirty.is_empty() { "watching, quiet".to_string() } else { format!("watching, changes in {}", dirty.iter().cloned().collect::<Vec<_>>().join(", ")) }
     } else {
-        "schedule alone".to_string()
+        "on schedule only".to_string()
     };
     h.push_str(&stat("Watch", esc(&watch)));
     let error_note = if errors > 0 { format!(", <span class=\"bad\">{}</span>", plural(errors as usize, "error")) } else { String::new() };
@@ -191,21 +191,21 @@ fn status_strip(v: &PageData, states: &[JobState]) -> String {
     }));
     h.push_str("</div>");
     if v.stale {
-        h.push_str(&format!("<div class=\"text-medium\" style=\"margin-top:6px\">A sync is running. This report was taken at {}, after the previous one.</div>", fmt_clock(v.snap.at)));
+        h.push_str(&format!("<div class=\"text-medium\" style=\"margin-top:6px\">A sync is running. This report is from {}, at the end of the previous sync.</div>", fmt_clock(v.snap.at)));
     }
     h
 }
 
-/// The unfinished operations section, empty if there are none. It lists the intent rows cleared at startup and any still in the database. A row still in the database means a plan failed partway through during this run.
+/// Build the section for interrupted plans, or an empty string if there are none. It lists the journal rows cleared at startup and any rows still in the database. A row still in the database means a plan failed partway through during this run.
 fn unfinished(v: &PageData) -> String {
     let cleared = v.rt.cleared_intents.lock().unwrap();
     let live = v.snap.intents.as_ref().map(|i| i.as_slice()).unwrap_or(&[]);
     if cleared.is_empty() && live.is_empty() && v.snap.intents.is_ok() {
         return String::new();
     }
-    let mut h = String::from("<section><div class=\"section-header\"><b class=\"bad\">Unfinished operations</b><span class=\"text-medium\">A previous run stopped mid-write. The next sync plans these again from the last recorded state.</span></div>");
+    let mut h = String::from("<section><div class=\"section-header\"><b class=\"bad\">Interrupted plans</b><span class=\"text-medium\">Replica stopped partway through these plans. The next sync plans them again from the last records.</span></div>");
     if let Err(e) = &v.snap.intents {
-        h.push_str(&format!("<div class=\"bad\">intent table unreadable: {}</div>", esc(e)));
+        h.push_str(&format!("<div class=\"bad\">journal unreadable: {}</div>", esc(e)));
     }
     for i in cleared.iter() {
         h.push_str(&format!("<div class=\"bad\">{} {}: {} <span class=\"text-light\">(found at startup)</span></div>", esc(&i.job), esc(&i.key.to_string()), esc(&i.detail)));
@@ -217,7 +217,7 @@ fn unfinished(v: &PageData) -> String {
     h
 }
 
-/// A job's section header, with its name, its file and location counts, its state tags, a link to its history, and its read_only switch.
+/// Build a job's section header. It shows the job's name, its file and location counts, its state tags, a link to its history, and its read-only switch.
 fn job_header(job: &JobReport, state: &JobState, all_read_only: bool) -> String {
     let (waiting, blocked) = job.counts(all_read_only);
     let tags = match state {
@@ -227,7 +227,7 @@ fn job_header(job: &JobReport, state: &JobState, all_read_only: bool) -> String 
     let controls = format!(
         "<span class=\"section-controls\"><a href=\"/history?job={}\" title=\"Overwritten and deleted versions kept in the archive.\">history</a>{}</span>",
         url_encode(&job.name),
-        read_only_switch(Some(&job.name), job.read_only, all_read_only.then_some("Every job is read-only, so this switch has no effect until every job is writing again.")),
+        read_only_switch(Some(&job.name), job.read_only, all_read_only.then_some("Read-only mode is on for every job. Turn it off in the header first.")),
     );
     format!(
         "<div class=\"section-header\"><b>{}</b><span class=\"text-medium\">{} across {}</span>{tags}{controls}</div>",
@@ -235,13 +235,13 @@ fn job_header(job: &JobReport, state: &JobState, all_read_only: bool) -> String 
     )
 }
 
-/// A job's sides, each followed by the patterns of its locations. A location whose root folder is missing gets a warning.
+/// List a job's sides, each followed by the patterns of its locations. A location with a missing root folder gets a warning.
 fn patterns(job: &JobReport) -> String {
     let mut h = String::from("<div class=\"patterns\">");
     for side in &job.sides {
         let note = if side.notes.is_empty() { String::new() } else { format!(" <span class=\"text-light\">({})</span>", esc(&side.notes.join(", "))) };
         let paths: Vec<String> = job.locations.iter().filter(|r| r.side == side.name).map(|r| {
-            format!("{}{}", esc(&tilde_str(&r.pattern)), if r.root_exists { "" } else { " <span class=\"warn\">(folder does not exist)</span>" })
+            format!("{}{}", esc(&tilde_str(&r.pattern)), if r.root_exists { "" } else { " <span class=\"warn\">(folder missing)</span>" })
         }).collect();
         h.push_str(&format!("<span class=\"location\"><b>{}</b>{note} <span class=\"path\">{}</span></span>", esc(&side.name), paths.join(", ")));
     }
@@ -249,7 +249,7 @@ fn patterns(job: &JobReport) -> String {
     h
 }
 
-/// A file table cell, showing what was observed for a key at a location and how it changed.
+/// Build a file table cell. It shows what replica observed for a key at a location and how that changed.
 fn cell(observation: &Observation, transition: Transition) -> String {
     match observation {
         Observation::Present(snap) => {
@@ -268,13 +268,13 @@ fn cell(observation: &Observation, transition: Transition) -> String {
     }
 }
 
-/// A row of the file table: the key with its plan or note, then a cell per location.
+/// Build a row of the file table: the key with its plan or note, then a cell per location.
 fn row(r: &RowView, read_only: bool) -> String {
     let plan = if !r.plan.is_empty() {
         let verb = if read_only { "blocked" } else { "next sync" };
         format!("<div class=\"plan {}\"><span class=\"plan-label\">{verb}</span>{}</div>", if read_only { "warn" } else { "" }, esc(&r.plan_text))
     } else if let Some(note) = &r.note {
-        format!("<div class=\"plan\"><span class=\"plan-label\">waiting</span>{}</div>", esc(note))
+        format!("<div class=\"plan\"><span class=\"plan-label\">skipped</span>{}</div>", esc(note))
     } else {
         String::new()
     };
@@ -286,7 +286,7 @@ fn row(r: &RowView, read_only: bool) -> String {
     h
 }
 
-/// A job's file table. Pending rows come first, then rows in sync. Each group is cut off at ROW_CAP unless `show_all` is set, as it is when the request carries `all=1` for this job.
+/// Build a job's file table. Rows waiting for a sync come first, then rows in sync. Each group stops at ROW_CAP unless `show_all` is set, as it is when the request carries `all=1` for this job.
 fn file_table(job: &JobReport, read_only: bool, show_all: bool) -> String {
     if job.rows.is_empty() {
         return "<div class=\"text-light\" style=\"margin-top:6px\">no files yet</div>".to_string();
@@ -307,17 +307,17 @@ fn file_table(job: &JobReport, read_only: bool, show_all: bool) -> String {
     if hidden_pending + hidden_synced > 0 {
         let mut parts = Vec::new();
         if hidden_pending > 0 {
-            parts.push(format!("{hidden_pending} more waiting sync"));
+            parts.push(format!("{hidden_pending} more waiting"));
         }
         if hidden_synced > 0 {
             parts.push(format!("{hidden_synced} more in sync"));
         }
-        h.push_str(&format!("<div class=\"more-files\">and {}; <a href=\"/?job={}&all=1\">show all</a></div>", parts.join(" and "), url_encode(&job.name)));
+        h.push_str(&format!("<div class=\"more-files\">and {} (<a href=\"/?job={}&all=1\">show all</a>)</div>", parts.join(" and "), url_encode(&job.name)));
     }
     h
 }
 
-/// A job's section: its header, its patterns, any warnings, then its file table. If the job failed or is unavailable, the section ends early with a message in place of the table.
+/// Build a job's section: its header, its patterns, any warnings, then its file table. If the job failed or is unavailable, the section ends early with a message in place of the table.
 fn job_section(job: &JobReport, state: &JobState, all_read_only: bool, show_all: bool) -> String {
     let mut h = format!("<section>{}", job_header(job, state, all_read_only));
     if let Some(e) = &job.error {
@@ -337,7 +337,7 @@ fn job_section(job: &JobReport, state: &JobState, all_read_only: bool, show_all:
     h
 }
 
-/// The activity list of recent events.
+/// Build the activity list of recent events.
 fn activity(recent: &[Stamped]) -> String {
     let mut h = String::from("<section><div class=\"section-header\"><b>Activity</b></div>");
     if recent.is_empty() {
@@ -355,10 +355,10 @@ fn activity(recent: &[Stamped]) -> String {
     h
 }
 
-/// A script that fetches the page every `seconds` seconds and replaces the body in place, so the page updates without a flash. It skips an update while the tab is hidden or text is selected. If a fetch fails, it shows a banner saying the page is stale.
+/// Build a script to reload the page body every `seconds` seconds without a full page load. It skips an update while the tab is hidden or text is selected. If a fetch fails, it shows a banner saying the page is out of date.
 fn refresh_script(seconds: u64) -> String {
     format!(
-        "<div id=\"unreachable\" class=\"banner bad\" hidden>location is not answering; this page is stale</div>\
+        "<div id=\"unreachable\" class=\"banner bad\" hidden>Replica stopped answering. This page is out of date.</div>\
          <script>setInterval(async()=>{{\
          if(document.hidden)return;\
          const sel=window.getSelection();if(sel&&!sel.isCollapsed)return;\
@@ -372,7 +372,7 @@ fn refresh_script(seconds: u64) -> String {
     )
 }
 
-/// The main page, built from a snapshot and the recent events.
+/// Build the main page from a snapshot and the recent events.
 pub fn main_page(v: &PageData) -> String {
     let report: &Report = &v.snap.report;
     let states: Vec<JobState> = report.jobs.iter().map(|r| r.state(report.all_read_only)).collect();
@@ -388,7 +388,7 @@ pub fn main_page(v: &PageData) -> String {
     page("", &h)
 }
 
-/// A page with a single notice. If `reload` is set, the browser returns to the main page after five seconds.
+/// Build a page with a single notice. With `reload`, the browser goes back to the main page after five seconds.
 pub fn notice_page(title: &str, text: &str, reload: bool) -> String {
     page(
         if reload { "<meta http-equiv=\"refresh\" content=\"5;url=/\">" } else { "" },
@@ -396,13 +396,13 @@ pub fn notice_page(title: &str, text: &str, reload: bool) -> String {
     )
 }
 
-/// A job's history page, listing archived versions newest first. A version has a download link if its blob is still on disk.
+/// Build a job's history page, with archived versions listed newest first. Each version gets a download link while its blob is still on disk.
 pub fn history_page(job: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs: &Blobs, all: bool) -> String {
     let mut h = format!("<header><a href=\"/\">&larr; back</a><span class=\"app-name\">Replica</span><span class=\"text-medium\">history of</span><b>{}</b></header>", esc(job));
     let entries = match entries {
         Ok(e) => e,
         Err(e) => {
-            h.push_str(&format!("<section><div class=\"bad\">Could not read the archive index: {}</div></section>", esc(&e)));
+            h.push_str(&format!("<section><div class=\"bad\">Failed to read the archive index: {}</div></section>", esc(&e)));
             return page("", &h);
         }
     };
@@ -412,7 +412,7 @@ pub fn history_page(job: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs
     }
     let shown = if all { entries.len() } else { entries.len().min(HISTORY_CAP) };
     h.push_str(&format!(
-        "<section><div class=\"section-header\"><b>Saved versions</b><span class=\"text-medium\">{}, newest first. To restore one, download it and put it back where the job expects it; a one-way job reverts a file restored on its downstream side.</span></div>",
+        "<section><div class=\"section-header\"><b>Saved versions</b><span class=\"text-medium\">{}, newest first. To restore a version, download it and copy it back into place. In a one-way job, the next sync overwrites a file restored on the receiving side.</span></div>",
         plural(entries.len(), "version"),
     ));
     h.push_str("<table><tr><th>when</th><th>file</th><th>location</th><th>path</th><th>reason</th><th>content</th><th></th></tr>");
@@ -432,13 +432,13 @@ pub fn history_page(job: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs
     }
     h.push_str("</table>");
     if shown < entries.len() {
-        h.push_str(&format!("<div class=\"more-files\">and {} older; <a href=\"/history?job={}&all=1\">show all</a></div>", entries.len() - shown, url_encode(job)));
+        h.push_str(&format!("<div class=\"more-files\">and {} older (<a href=\"/history?job={}&all=1\">show all</a>)</div>", entries.len() - shown, url_encode(job)));
     }
     h.push_str("</section>");
     page("", &h)
 }
 
-/// The history of a job as JSON, for the command line.
+/// Build a job's history as JSON, for the command line.
 pub fn history_json(job: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs: &Blobs) -> String {
     match entries {
         Err(e) => format!("{{\"job\":{},\"error\":{}}}", json_str(job), json_str(&e)),

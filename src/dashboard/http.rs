@@ -1,4 +1,4 @@
-//! Enough HTTP/1.1 for the loopback dashboard: request parsing and responses, the loopback checks on Host and Origin, and escaping for URLs, HTML, and JSON.
+//! Minimal HTTP/1.1 support for the loopback dashboard. It parses requests, writes responses, checks that Host and Origin are loopback addresses, and escapes text for URLs, HTML, and JSON.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// Request heads are cut off at this many bytes.
 const MAX_HEAD: usize = 16 * 1024;
 
-/// A parsed request line and headers.
+/// Request line and headers of a parsed request.
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -33,7 +33,7 @@ impl Request {
         Some(Request { method, path, query, headers })
     }
 
-    /// Read a request head from the stream. The client has five seconds in total to send the whole head, however slowly it sends.
+    /// Read a request head from the stream. A slow client gets five seconds in total to send the whole head.
     pub fn read(stream: &mut TcpStream) -> Option<Request> {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -58,12 +58,12 @@ impl Request {
         Request::parse(&String::from_utf8_lossy(&buf))
     }
 
-    /// The first header with this lowercase name.
+    /// Look up the first header with this lowercase name.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
-    /// The decoded value of a query parameter, or None if the query lacks it.
+    /// Look up a query parameter and decode its value, or return None if the query lacks it.
     pub fn param(&self, key: &str) -> Option<String> {
         self.query.split('&').find_map(|pair| {
             let (k, v) = pair.split_once('=')?;
@@ -72,7 +72,7 @@ impl Request {
     }
 }
 
-/// A response ready to write.
+/// Response status, headers, and body, ready to write.
 pub struct Response {
     pub status: &'static str,
     pub content_type: &'static str,
@@ -97,7 +97,7 @@ impl Response {
         Response::new(status, "text/plain; charset=utf-8", body.into())
     }
 
-    /// A 303 redirect to the main page, sent by the control routes after they act.
+    /// Redirect to the main page with a 303, sent by the control routes after they act.
     pub fn redirect_home() -> Response {
         let mut r = Response::new("303 See Other", "text/plain", "");
         r.extra.push("Location: /".into());
@@ -109,7 +109,7 @@ impl Response {
     }
 
     pub fn method_not_allowed(allow: &str) -> Response {
-        let mut r = Response::text("405 Method Not Allowed", format!("method not allowed; use {allow}"));
+        let mut r = Response::text("405 Method Not Allowed", format!("use {allow} for this path"));
         r.extra.push(format!("Allow: {allow}"));
         r
     }
@@ -139,22 +139,25 @@ pub fn is_loopback_host(host: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
-/// Check that a POST comes from the dashboard itself. The Host must be loopback, to block DNS rebinding. If the browser sends an Origin, it must be a loopback address on the dashboard's port. If it sends Sec-Fetch-Site, the request must come from the dashboard page or straight from the address bar.
+/// Check that a POST comes from the dashboard itself:
+/// - Host must be a loopback address, to block DNS rebinding.
+/// - Origin, if the browser sends one, must be a loopback address on the dashboard's port.
+/// - Sec-Fetch-Site, if the browser sends it, must show a request from the dashboard page or straight from the address bar.
 pub fn post_allowed(req: &Request, port: u16) -> Result<(), String> {
     match req.header("host") {
         Some(h) if is_loopback_host(h) => {}
-        Some(h) => return Err(format!("POST refused: Host {h:?} is not loopback")),
+        Some(h) => return Err(format!("POST refused: Host {h:?} must be a loopback address")),
         None => return Err("POST refused: no Host header".into()),
     }
     if let Some(origin) = req.header("origin") {
         let ok = origin.strip_prefix("http://").is_some_and(|rest| is_loopback_host(rest) && rest.rsplit_once(':').is_some_and(|(_, p)| p == port.to_string()));
         if !ok {
-            return Err(format!("POST refused: Origin {origin:?} is not this dashboard"));
+            return Err(format!("POST refused: Origin {origin:?} must be this dashboard's address"));
         }
     }
-    if let Some(side) = req.header("sec-fetch-site") {
-        if !matches!(side, "same-origin" | "none") {
-            return Err(format!("POST refused: Sec-Fetch-Site {side:?}"));
+    if let Some(fetch_site) = req.header("sec-fetch-site") {
+        if !matches!(fetch_site, "same-origin" | "none") {
+            return Err(format!("POST refused: Sec-Fetch-Site {fetch_site:?}"));
         }
     }
     Ok(())
@@ -165,7 +168,7 @@ pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Decode a query value. The loop works on bytes instead of chars, so a stray `%` before a multibyte character leaves that character intact.
+/// Decode a query value byte by byte. A stray `%` before a multibyte character then leaves that character intact.
 pub fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -229,11 +232,11 @@ mod tests {
 
     #[test]
     fn requests_parse_headers_and_query() {
-        let req = Request::parse("POST /read_only?job=a%20b&to=closed HTTP/1.1\r\nHost: localhost:18516\r\nOrigin: http://localhost:18516\r\n\r\n").unwrap();
+        let req = Request::parse("POST /read-only?job=a%20b&to=on HTTP/1.1\r\nHost: localhost:18516\r\nOrigin: http://localhost:18516\r\n\r\n").unwrap();
         assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/read_only");
+        assert_eq!(req.path, "/read-only");
         assert_eq!(req.param("job").as_deref(), Some("a b"));
-        assert_eq!(req.param("to").as_deref(), Some("closed"));
+        assert_eq!(req.param("to").as_deref(), Some("on"));
         assert_eq!(req.header("host"), Some("localhost:18516"));
         assert!(Request::parse("").is_none());
     }

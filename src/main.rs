@@ -1,4 +1,4 @@
-//! The program's entry point, which hands most subcommands to the cli module and runs the daemon itself. The daemon loads the configuration, opens the state folder, and serves the dashboard. It then runs a cycle at each interval, or sooner when the watcher reports a change, until a signal or a dashboard command stops it.
+//! Entry point of the program. Most subcommands go to the cli module. `run` stays here: it loads the configuration, opens the state folder, and serves the dashboard. After that it runs a cycle at each interval, or sooner when the watcher reports a change, until a signal or a dashboard command stops it.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
@@ -22,15 +22,15 @@ use replica::disk::Local;
 use replica::store::Store;
 use replica::watch::{Notice, Watch};
 
-/// Signal handler. It only stores an atomic flag, which is safe inside a signal handler. The engine checks the flag between keys and stops.
+/// Signal handler. It sets an atomic flag and returns, since atomic stores are safe inside a signal handler. Between keys, the engine checks the flag and stops.
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-/// Catch SIGTERM and SIGINT, so the daemon finishes the key it is applying before it exits.
+/// Catch SIGTERM and SIGINT. Replica then finishes the key it is applying before it exits.
 fn install_signal_handlers() {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // SAFETY: the handler only stores an atomic, which is async-signal-safe. Passing a plain function pointer to signal() is its documented use.
+    // SAFETY: the handler only stores an atomic. Atomic stores are async-signal-safe. signal() is documented to take a plain function pointer like this one.
     unsafe {
         libc::signal(libc::SIGTERM, handler);
         libc::signal(libc::SIGINT, handler);
@@ -49,7 +49,7 @@ fn render_line(e: &Event) -> String {
     }
 }
 
-/// A message for the main loop: a dashboard command or a watcher notice.
+/// Message for the main loop: a dashboard command or a watcher notice.
 enum Msg {
     Command(dashboard::Command),
     Notice(Notice),
@@ -136,14 +136,14 @@ fn build_hooks(loaded: &config::Loaded, runtime: &Arc<Runtime>, events: &Arc<Mut
     Ok(hooks)
 }
 
-/// The run subcommand: start the daemon and run cycles until it stops. With --once it runs a single cycle and returns 1 if that cycle had errors.
+/// Carry out `replica run`: open the state folder and run cycles until replica stops. With --once, run a single cycle and return 1 if it had errors.
 fn run_daemon(config_path: &Path, once: bool, read_only_flag: bool) -> Result<i32> {
     let (loaded, problems) = cli::load_checked(config_path)?;
-    let state = loaded.settings.state.clone().context("the config needs a top-level state directory to run")?;
+    let state = loaded.settings.state.clone().context("the config sets no state folder. Add a top-level state entry with the folder for replica's database and logs")?;
     fs::create_dir_all(&state).with_context(|| format!("creating {}", state.display()))?;
     install_signal_handlers();
 
-    // Lock the state folder so that a second daemon cannot run against the same database.
+    // Lock the state folder to keep a second replica process off the same database.
     let lock_path = state.join("replica.lock");
     let lock = fs::File::create(&lock_path).with_context(|| format!("creating {}", lock_path.display()))?;
     if let Err(e) = lock.try_lock() {
@@ -173,7 +173,7 @@ fn run_daemon(config_path: &Path, once: bool, read_only_flag: bool) -> Result<i3
         commands: cmd_tx,
         exit_code: AtomicI32::new(0),
     });
-    // Forward dashboard commands from their own channel into the main loop's channel. The dashboard then stays independent of the watcher and its notice type.
+    // Forward dashboard commands from their own channel into the main loop's channel. That way the dashboard code stays separate from the watcher and its notice type.
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -280,7 +280,7 @@ fn run_daemon(config_path: &Path, once: bool, read_only_flag: bool) -> Result<i3
         let ops = runtime.ops_applied.load(Ordering::Relaxed) - ops_before;
         let errors = runtime.errors.load(Ordering::Relaxed) - errors_before;
         if ops > 0 || errors > 0 {
-            eprintln!("cycle {n} done in {}: {}, {}", dashboard::fmt_dur(took), dashboard::plural(ops as usize, "file operation"), dashboard::plural(errors as usize, "error"));
+            eprintln!("sync {n} done in {}: {} and {}", dashboard::fmt_dur(took), dashboard::plural(ops as usize, "file operation"), dashboard::plural(errors as usize, "error"));
         }
         Ok(errors)
     };
@@ -300,7 +300,7 @@ fn run_daemon(config_path: &Path, once: bool, read_only_flag: bool) -> Result<i3
             dirty_deadline = None;
             if once {
                 if errors > 0 {
-                    eprintln!("replica: {} in the only cycle", dashboard::plural(errors as usize, "error"));
+                    eprintln!("replica: the sync ended with {}", dashboard::plural(errors as usize, "error"));
                     return Ok(1);
                 }
                 return Ok(0);
@@ -316,7 +316,7 @@ fn run_daemon(config_path: &Path, once: bool, read_only_flag: bool) -> Result<i3
             }
             continue;
         }
-        // Sleep until the nearest deadline or the next message. A signal only sets STOP without waking this thread, so cap the sleep at a second to notice it.
+        // Sleep until the nearest deadline or the next message. A signal sets STOP without waking this thread. To notice the signal in time, the sleep lasts at most a second.
         let mut wait = Duration::from_secs(1);
         if !paused {
             wait = wait.min(deadline.saturating_duration_since(now));

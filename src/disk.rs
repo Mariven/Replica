@@ -1,7 +1,7 @@
-//! File operations for the engine. The engine lists, reads, writes, and removes files through the `Disk` trait instead of calling the filesystem directly. `Local`, for the local filesystem, is the only implementation. The trait is there so that a remote one can be added without changing the engine.
+//! File operations for the engine. Engine code lists, reads, writes, and removes files through the `Disk` trait. `Local` implements the trait for the local filesystem. To support a remote filesystem, add another implementation of the trait. Engine code stays the same.
 //!
-//! A write goes to a temporary file in the target's directory, is synced, and is then renamed over the target. After a crash the target holds either the old file or the complete new one.
-//! Before a file is created or deleted, a marker file is placed beside it with a note for anyone who finds it after a crash. Directory walks skip markers.
+//! Writes go first to a temporary file in the target's directory. `Local` syncs that file and then renames it over the target. After a crash, the target holds either the old file or the complete new one.
+//! Before Replica creates or deletes a file, it places a marker file beside it. Each marker holds a note for a person to read after a crash. Directory walks skip markers.
 
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -10,23 +10,23 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-/// Suffix of the temporary file a write goes to before the rename.
+/// Suffix of the temporary file for a write, before the rename.
 pub const TEMP_SUFFIX: &str = ".replica-write";
 /// Suffix of the marker placed beside a file during a create or delete.
 pub const MARKER_SUFFIX: &str = ".replica.tmp";
-/// The maximum file name length on most filesystems, in bytes.
+/// Maximum file name length on most filesystems, in bytes.
 const NAME_MAX: usize = 255;
 
-/// The file type, as reported by a directory entry or a stat call.
+/// File type, as reported by a directory entry or a stat call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     File,
     Dir,
-    /// Symbolic links, sockets, devices, and anything else that is neither a file nor a directory. Walks skip these entries, but a location path of this kind counts as unreadable.
+    /// Symbolic links, sockets, devices, and anything else besides files and directories. Walks skip these entries. For a location path, this kind counts as unreadable.
     Other,
 }
 
-/// A directory entry.
+/// Name and type of a directory entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
@@ -39,19 +39,19 @@ pub struct Meta {
     pub kind: EntryKind,
     pub size: u64,
     pub mtime: SystemTime,
-    /// The rwx permission bits for owner, group, and others.
+    /// Permission bits (rwx) for owner, group, and others.
     pub mode: u32,
 }
 
-/// The result of an atomic write: the file's new modification time, and a warning if a step failed without stopping the write.
+/// Result of an atomic write: the file's new modification time, plus a warning when a minor step failed during an otherwise complete write.
 pub struct Written {
     pub mtime: SystemTime,
     pub warning: Option<String>,
 }
 
-/// The file operations the engine uses.
+/// File operations for the engine.
 pub trait Disk: Send + Sync {
-    /// Entries of a directory. A missing directory lists as empty, but any other failure is returned as an error.
+    /// Entries of a directory. A missing directory lists as empty. Other failures come back as errors.
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>>;
     /// Metadata of a path, or None if nothing is there.
     fn stat(&self, path: &Path) -> io::Result<Option<Meta>>;
@@ -69,11 +69,11 @@ pub trait Disk: Send + Sync {
     }
 }
 
-/// The local filesystem.
+/// Implementation of `Disk` for the local filesystem.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Local;
 
-/// The rwx permission bits of a file, for owner, group, and others.
+/// Permission bits (rwx) of a file, for owner, group, and others.
 fn mode_bits(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     meta.permissions().mode() & 0o777
@@ -119,11 +119,11 @@ impl Disk for Local {
         let mut warning = None;
         let staged: Result<()> = (|| {
             let mut f = fs::File::create(&tmp).with_context(|| format!("creating temp file {}", tmp.display()))?;
-            // The mode is set before any content is written, so a copy of a private file is protected from the first byte.
+            // Set the mode before writing any content. A copy of a private file is then protected from the first byte on.
             if let Some(m) = mode {
                 use std::os::unix::fs::PermissionsExt;
                 if let Err(e) = f.set_permissions(fs::Permissions::from_mode(m)) {
-                    warning = Some(format!("could not set mode {m:o} on {}: {e}", path.display()));
+                    warning = Some(format!("failed to set mode {m:o} on {}: {e}", path.display()));
                 }
             }
             io::copy(content, &mut f).with_context(|| format!("writing {}", tmp.display()))?;
@@ -138,7 +138,7 @@ impl Disk for Local {
             return Err(e);
         }
         fs::rename(&tmp, path).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        // The parent directory is synced so the rename survives a crash. Some filesystems refuse to sync a directory. That error is ignored, because the file content is already synced.
+        // Sync the parent directory to make the rename survive a crash. Some filesystems refuse to sync a directory. Ignore that error: the file content is already synced at this point.
         if let Ok(d) = fs::File::open(parent) {
             let _ = d.sync_all();
         }
@@ -162,7 +162,7 @@ impl Disk for Local {
     }
 }
 
-/// The name `<prefix><name><suffix>` for a file beside `path`. If that is longer than NAME_MAX, a 16-character hash of the name takes the place of the name.
+/// Name `<prefix><name><suffix>` for a file beside `path`. When that name is longer than NAME_MAX, a 16-character hash of the file name replaces the file name.
 pub fn sibling_name(path: &Path, prefix: &str, suffix: &str) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     if prefix.len() + name.len() + suffix.len() <= NAME_MAX {
@@ -177,7 +177,7 @@ pub fn marker_path(target: &Path) -> PathBuf {
     target.parent().unwrap_or(Path::new("/")).join(sibling_name(target, "", MARKER_SUFFIX))
 }
 
-/// True for the daemon's own temporary and marker files, so that walks can skip them.
+/// True for Replica's own temporary and marker files. Walks call it to skip them.
 pub fn is_own_file(name: &str) -> bool {
     name.ends_with(TEMP_SUFFIX) || name.ends_with(MARKER_SUFFIX)
 }
@@ -214,7 +214,7 @@ mod tests {
         let meta = Local.stat(&path).unwrap().unwrap();
         assert_eq!((meta.kind, meta.size), (EntryKind::File, 2));
         assert!(fs::read_dir(tmp.path().join("sub")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(TEMP_SUFFIX)));
-        // A missing directory lists as empty, a missing path stats as None, and removing a file twice succeeds.
+        // Missing directories list as empty, missing paths stat as None, and a second removal of a file succeeds.
         assert!(Local.list(&tmp.path().join("absent")).unwrap().is_empty());
         assert_eq!(Local.stat(&tmp.path().join("absent")).unwrap(), None);
         Local.remove(&path).unwrap();

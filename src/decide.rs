@@ -1,8 +1,8 @@
-//! The decision for a key: what each of its locations should hold, given their transitions and the job's policy.
+//! Decision logic for a key: given the transition at each location and the job's policy, work out what each location should hold.
 //!
-//! Each rule in docs/design.md is marked below by its name, either on a function or on a comment inside `decide`: Voice, Admit, Hold, Contest, Stand, Conform, Resolve, Operation.
-//! A location is decided from the records and observations of the key alone, so locations can be visited in any order.
-//! The result is an assignment, which says whether each location keeps its current state, receives new content, or has its file deleted. Held locations are listed with the reason.
+//! Decision steps here match the rules described in docs/design.md.
+//! Each location's outcome depends only on the key's records and observations. `decide` can visit the locations in any order and get the same result.
+//! `decide` returns an assignment. It says for each location whether to keep the current state, write new content, or delete the file. Skipped locations go in a separate list, each with its reason.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::flow::{Flow, Kind, Policy, Property, Rule};
 use crate::observe::{Recorded, Hash, Observation, Snapshot, Transition, classify};
 
-/// A location of a key, with its recorded recorded and what this cycle observed there.
+/// Input to `decide` for a location of a key: its record and what this cycle observed there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub id: String,
@@ -22,48 +22,48 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// How the file changed since its recorded was recorded.
+    /// Classify how the file changed since the last sync.
     pub fn transition(&self) -> Transition {
         classify(&self.recorded, &self.observation)
     }
 
-    /// The observed snapshot, if the file is present.
+    /// Return the observed snapshot if the file is present.
     fn snapshot(&self) -> Option<&Snapshot> {
         self.observation.snapshot()
     }
 
-    /// True if the file is present and still matches its recorded snapshot, so its content is the last synced version.
+    /// True if the file is present and still matches its recorded snapshot. Such a file holds the last synced version.
     fn settled(&self) -> bool {
         self.recorded.snapshot().is_some() && self.transition() == Transition::Unchanged && self.snapshot().is_some()
     }
 
-    /// True if the cycle could not read the file.
+    /// True if the cycle failed to read the file.
     fn unreadable(&self) -> bool {
         matches!(self.observation, Observation::Unreadable(_))
     }
 
-    /// The file name, which the `name` resolver rule compares.
+    /// Return the file name for the `name` resolve rule to compare.
     fn file_name(&self) -> String {
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
 }
 
-/// All locations of a key.
+/// Inputs for the locations of a key.
 #[derive(Clone, Debug)]
 pub struct Situation {
     pub slots: Vec<Slot>,
 }
 
-/// A changed location's request to its peers: take its content, or delete the file.
+/// Request from a changed location to the others: take its content, or delete the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proposal {
-    /// The content with this hash, as held by location `from`.
+    /// Content with this hash, found at location `from`.
     Content { from: String, hash: Hash },
     Absent,
 }
 
 impl Proposal {
-    /// The content hash, or None for absence. Candidates with the same value are on the same side of a contest.
+    /// Return the content hash, or None for a deletion. `resolve` counts candidates with the same value as agreeing with each other.
     fn value(&self) -> Option<Hash> {
         match self {
             Proposal::Content { hash, .. } => Some(*hash),
@@ -72,39 +72,39 @@ impl Proposal {
     }
 }
 
-/// The state a location should be in after the plan runs.
+/// Target state of a location after the plan runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Desired {
     Keep,
-    /// The content with this hash, taken from location `from`. When `copy_times` is on, the write also copies the mtime of `from`.
+    /// Content with this hash, taken from location `from`. With `copy_times` on, the write also copies the modification time of `from`.
     Content { from: String, hash: Hash },
     Absent,
 }
 
-/// A write or delete that brings a location to its desired state.
+/// File operation for bringing a location to its desired state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Write the content with this hash to location `to`. The mtime, if copied, comes from location `from`.
+    /// Write the content with this hash to location `to`. When modification times are copied, the time comes from location `from`.
     Write { to: String, hash: Hash, from: String },
     Delete { at: String },
 }
 
-/// The decision for a key.
+/// Decision for a key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Assignment {
-    /// The desired state of each location, by id. Held locations are left out.
+    /// Desired state of each location, keyed by id. Skipped locations are left out.
     pub desired: BTreeMap<String, Desired>,
-    /// The held locations and the reason for each, in slot order.
+    /// Skipped locations with the reason for each, in slot order.
     pub skipped: Vec<(String, String)>,
 }
 
 impl Assignment {
-    /// The writes and deletes that take each location from what was observed to its desired state.
+    /// List the writes and deletes that take each location from its observed state to its desired state.
     pub fn ops(&self, situation: &Situation) -> Vec<Op> {
         situation.slots.iter().filter_map(|slot| operation(slot, self.desired.get(&slot.id)?)).collect()
     }
 
-    /// True if the location with this id is held.
+    /// True if the location with this id is skipped.
     pub fn is_skipped(&self, id: &str) -> bool {
         self.skipped.iter().any(|(h, _)| h == id)
     }
@@ -123,7 +123,7 @@ pub fn decide(policy: &Policy, situation: &Situation) -> Assignment {
             continue;
         }
         let own = proposals[ti].as_ref();
-        // Hold: if the flow carries the target's proposal to an unreadable peer, the target is held as well. Its recorded is left alone, so the change is still pending when the peer can be read again.
+        // When the flow carries the target's proposal to an unreadable location, skip the target as well. Its record stays unchanged. A later cycle finds the same change again once the other location is readable.
         if let Some(p) = own {
             if let Some(u) = unreadable.iter().find(|u| travels(&policy.flow, target, p, u)) {
                 out.skipped.push((target.id.clone(), format!("waiting on {}: unreadable", u.id)));
@@ -131,21 +131,21 @@ pub fn decide(policy: &Policy, situation: &Situation) -> Assignment {
             }
         }
         let peers = || slots.iter().zip(&proposals).filter(|(s, _)| s.id != target.id);
-        // Contest: the candidates are the proposals of readable peers that the flow carries to the target.
+        // Gather candidates: proposals from readable locations, if the flow carries them to the target.
         let mut candidates: Vec<(&Slot, Proposal)> = peers()
             .filter(|(s, _)| !s.unreadable())
             .filter_map(|(s, p)| p.as_ref().filter(|p| travels(&policy.flow, s, p, target)).map(|p| (s, p.clone())))
             .collect();
         if !candidates.is_empty() {
-            // The target's own proposal joins them if the flow carries it back to one of those peers.
+            // Add the target's own proposal if the flow carries it back to one of those locations.
             if let Some(p) = own {
                 if candidates.iter().any(|(c, _)| travels(&policy.flow, target, p, c)) {
                     candidates.push((target, p.clone()));
                 }
             }
         } else {
-            // Stand: if the flow carries the target's proposal to some peer, the target keeps its state.
-            // Conform: otherwise the candidates are the settled peers whose content the flow carries to the target.
+            // With no candidates, the target keeps its state if the flow carries its own proposal to another location.
+            // Otherwise, take candidates from settled locations, if the flow carries their content to the target.
             let heard = own.is_some_and(|p| peers().any(|(s, _)| travels(&policy.flow, target, p, s)));
             if !heard {
                 candidates = peers()
@@ -170,7 +170,7 @@ pub fn decide(policy: &Policy, situation: &Situation) -> Assignment {
     out
 }
 
-/// Voice: the proposal a location makes from its transition. A location where a file appeared proposes its content only if no location of the key has a record yet. Otherwise it conforms to its peers.
+/// Turn a location's transition into a proposal. An edit, a recreation, or a deletion always produces one. A newly appeared file proposes its content only while the key has no records anywhere. Once records exist, the new file gets no proposal and takes content from the other locations instead.
 fn proposal_of(slot: &Slot, established: bool) -> Option<Proposal> {
     let content = || slot.snapshot().map(|s| Proposal::Content { from: slot.id.clone(), hash: s.hash });
     match slot.transition() {
@@ -181,7 +181,7 @@ fn proposal_of(slot: &Slot, established: bool) -> Option<Proposal> {
     }
 }
 
-/// Admit: the edge kinds along which a proposal can reach a target, given what was observed at the target. An unreadable target admits the kinds for a present file and for a missing one, since it is unknown whether the file exists.
+/// List the edge kinds that can carry a proposal to a target, based on what the cycle observed at the target. Content needs an edit edge to reach a present file and a create edge to reach a missing one. For an unreadable target, either kind works, since the file may exist there or be missing. A deletion travels along delete edges and has no effect on a missing file.
 fn admitted_kinds(proposal: &Proposal, target: &Observation) -> &'static [Kind] {
     match (proposal, target) {
         (Proposal::Content { .. }, Observation::Present(_)) => &[Kind::Edit],
@@ -192,12 +192,12 @@ fn admitted_kinds(proposal: &Proposal, target: &Observation) -> &'static [Kind] 
     }
 }
 
-/// True if the flow carries the proposal from the side of `from` to the side of `to` along an edge of an admitted kind.
+/// True if the flow carries the proposal from the side of `from` to the side of `to` along an edge kind from `admitted_kinds`.
 fn travels(flow: &Flow, from: &Slot, proposal: &Proposal, to: &Slot) -> bool {
     admitted_kinds(proposal, &to.observation).iter().any(|k| flow.carries(*k, &from.side, &to.side))
 }
 
-/// Resolve: if the candidates all have the same value, the target takes it. Otherwise a candidate wins if it beats each candidate with a different value under the rules. If none does, the result is a conflict and the target is held.
+/// Pick the winning proposal among the candidates. When they all agree, the target takes the shared value. Otherwise a candidate wins by beating each disagreeing candidate under the resolve rules. If no candidate wins, return a conflict reason for the caller to skip the target.
 fn resolve(rules: &[Rule], candidates: &[(&Slot, Proposal)]) -> Result<Proposal, String> {
     let distinct: BTreeSet<Option<Hash>> = candidates.iter().map(|(_, p)| p.value()).collect();
     if distinct.len() == 1 {
@@ -213,7 +213,7 @@ fn resolve(rules: &[Rule], candidates: &[(&Slot, Proposal)]) -> Result<Proposal,
     Err(format!("conflict: {} (no rule decides)", names.join(" vs ")))
 }
 
-/// True if `w` beats `o` under the first rule that decides between them. If the files tie on a property, that rule is skipped. If no rule decides, `w` does not beat `o`.
+/// True if `w` beats `o` under the first rule that picks between them. When the files tie on a property, the loop moves on to the next rule. When no rule picks a winner, return false.
 fn beats(rules: &[Rule], w: &Slot, o: &Slot) -> bool {
     for rule in rules {
         match rule {
@@ -241,7 +241,7 @@ fn beats(rules: &[Rule], w: &Slot, o: &Slot) -> bool {
     false
 }
 
-/// Whether `w` beats `o` on a property, or None on a tie so the caller can try the next rule. A present file beats a missing one.
+/// Compare `w` and `o` on a property. Return Some(true) if `w` wins and Some(false) if `o` wins. On a tie, return None for the caller to try the next rule. A present file beats a missing one.
 fn property_beats(by: Property, w: &Slot, o: &Slot) -> Option<bool> {
     let order = match (w.snapshot(), o.snapshot()) {
         (Some(ws), Some(os)) => match by {
@@ -260,7 +260,7 @@ fn property_beats(by: Property, w: &Slot, o: &Slot) -> Option<bool> {
     }
 }
 
-/// Operation: the write or delete that brings a location to its desired state, or None if it is already there.
+/// Work out the write or delete that brings a location to its desired state. Return None if the location is already there.
 fn operation(slot: &Slot, desired: &Desired) -> Option<Op> {
     match (desired, &slot.observation) {
         (Desired::Content { from, hash }, Observation::Present(snap)) => (snap.hash != *hash).then(|| Op::Write { to: slot.id.clone(), hash: *hash, from: from.clone() }),
@@ -270,7 +270,7 @@ fn operation(slot: &Slot, desired: &Desired) -> Option<Op> {
     }
 }
 
-/// The operations as text with location ids, in the form the intent row stores.
+/// Format the operations with location ids, as the journal row stores them.
 pub fn describe_ops(ops: &[Op]) -> String {
     ops.iter().map(|op| match op {
         Op::Write { to, hash, from } => format!("write {to} <- {from} ({})", crate::observe::short_hash(hash)),
@@ -278,7 +278,7 @@ pub fn describe_ops(ops: &[Op]) -> String {
     }).collect::<Vec<_>>().join("; ")
 }
 
-/// The plan as text with display names and with writes grouped by source, as in `copy source -> dest (a), dest (b); delete at dest (c)`.
+/// Format the plan with display names and group the writes by source, for example `copy source -> dest (a), dest (b); delete at dest (c)`.
 pub fn describe_plan(names: &BTreeMap<&str, &str>, ops: &[Op]) -> String {
     let name = |id: &str| names.get(id).map(|n| (*n).to_owned()).unwrap_or_else(|| id.to_owned());
     let mut copies: Vec<(String, Vec<String>)> = Vec::new();
@@ -340,7 +340,7 @@ mod tests {
         Op::Delete { at: at.into() }
     }
 
-    /// Decide a key and return its operations and the ids of the held locations.
+    /// Decide a key and return its operations and the ids of the skipped locations.
     fn run(p: &Policy, s: &Situation) -> (Vec<Op>, Vec<String>) {
         let a = decide(p, s);
         (a.ops(s), a.skipped.iter().map(|(id, _)| id.clone()).collect())
@@ -352,14 +352,14 @@ mod tests {
             slot("a", "a", rec(1, 100), present(2, 200)),
             slot("b", "b", rec(1, 100), present(3, 300)),
         ]);
-        // Both files have size 1, so the size rule ties and mtime picks b.
+        // Both files have size 1. After the tie on `larger`, the `newer` rule picks b.
         assert_eq!(run(&policy("a <-> b [edit]", "larger; newer"), &s).0, vec![copy("b", "a", 3)]);
         assert_eq!(run(&policy("a <-> b [edit]", "larger; a > b"), &s).0, vec![copy("a", "b", 2)]);
         assert_eq!(run(&policy("a <-> b [edit]", "larger"), &s).1, vec!["a", "b"]);
     }
 
     #[test]
-    fn unreadable_slot_is_held_alone_and_undelivered_proposals_wait() {
+    fn unreadable_slot_is_skipped_alone_and_undelivered_proposals_wait() {
         let s = sit(vec![
             slot("a", "a", rec(1, 100), present(2, 200)),
             slot("b", "b", rec(1, 100), Observation::Unreadable("is a directory".into())),
@@ -368,18 +368,18 @@ mod tests {
         let a = decide(&policy("a -> {b, c} [edit]", ""), &s);
         assert_eq!(a.ops(&s), vec![copy("a", "c", 2)]);
         assert_eq!(a.skipped, vec![("a".to_string(), "waiting on b: unreadable".to_string()), ("b".to_string(), "unreadable: is a directory".to_string())]);
-        // Here the only edge runs from c to a. Since a's edit cannot reach b, a is not held. Instead c overwrites the edit.
+        // With a single edge from c to a, a's edit has no route to b. Replica keeps a in the plan and lets c overwrite the edit.
         let a = decide(&policy("c -> a [edit]", ""), &s);
         assert_eq!(a.ops(&s), vec![copy("c", "a", 1)]);
         assert_eq!(a.skipped, vec![("b".to_string(), "unreadable: is a directory".to_string())]);
-        // b is unreadable, so it offers no content. a is settled and makes no proposal, so a is not held either.
+        // b is unreadable and offers no content. a is settled, makes no proposal, and stays off the skipped list.
         let a = decide(&policy("a <-> b [edit]", ""), &sit(vec![
             slot("a", "a", rec(1, 100), present(1, 100)),
             slot("b", "b", rec(1, 100), Observation::Unreadable("denied".into())),
         ]));
         assert!(a.ops(&sit(vec![])).is_empty());
         assert_eq!(a.skipped, vec![("b".to_string(), "unreadable: denied".to_string())]);
-        // A deletion at a is held the same way when a delete edge leads to the unreadable peer.
+        // When a delete edge leads to unreadable b, a deletion at a is skipped the same way.
         let a = decide(&policy("a <-> b [edit]; a -> b [delete]", ""), &sit(vec![
             slot("a", "a", rec(1, 100), Observation::Missing),
             slot("b", "b", rec(1, 100), Observation::Unreadable("denied".into())),
@@ -388,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn unilateral_edit_wins_regardless_of_mtime() {
+    fn unilateral_edit_wins_regardless_of_modification_time() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(2, 50)),
             slot("dest", "dest", rec(1, 100), present(1, 100)),
@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_differing_edits_hold_without_a_rule_and_mtime_breaks_the_tie() {
+    fn concurrent_differing_edits_are_skipped_without_a_rule_and_newer_breaks_the_tie() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(2, 200)),
             slot("dest", "dest", rec(1, 100), present(3, 300)),
@@ -456,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn late_join_conforms_instead_of_proposing() {
+    fn late_file_takes_existing_content_instead_of_proposing() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(1, 100)),
             slot("dest", "dest", Recorded::None, present(9, 999)),
@@ -466,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_recreated_over_a_tombstone_proposes_like_an_edit() {
+    fn a_file_recreated_over_a_deletion_record_proposes_like_an_edit() {
         let s = sit(vec![
             slot("source", "source", Recorded::Deleted, present(5, 500)),
             slot("dest", "dest", rec(1, 100), present(1, 100)),
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn first_run_seeds_identical_content_and_contests_differing() {
+    fn first_run_records_identical_content_and_conflicts_on_differing() {
         let same = sit(vec![
             slot("source", "source", Recorded::None, present(1, 100)),
             slot("dest", "dest", Recorded::None, present(1, 200)),
@@ -516,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_against_deletion_is_a_conflict_where_the_file_beats_the_absence_under_mtime() {
+    fn edit_against_deletion_is_a_conflict_where_the_file_beats_the_absence_under_newer() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), Observation::Missing),
             slot("dest", "dest", rec(1, 100), present(2, 200)),
@@ -530,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn mirror_overwrites_dest_changes_and_fans_out() {
+    fn mirror_overwrites_dest_changes_and_fills_each_split_location() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(1, 100)),
             slot("dest[project=a]", "dest", rec(1, 100), present(2, 999)),
@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn size_and_name_properties() {
+    fn larger_and_name_properties() {
         let big = Snapshot { size: 10, ..snap(2, 100) };
         let s = sit(vec![
             slot("a", "a", rec(1, 100), Observation::Present(big)),

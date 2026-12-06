@@ -1,13 +1,13 @@
 //! End-to-end tests of these job features, run over temporary folders:
-//!     - split under a constraint
-//!     - labeled patterns that keep their ids when others are added
-//!     - a file recreated over a tombstone
+//!     - a split side with a constraint
+//!     - labeled patterns keeping their ids as others are added
+//!     - a file recreated after a recorded deletion
 //!     - transforms along an edge
-//!     - actions on resolved keys and changed cycles
+//!     - actions on synced keys and on cycles with changes
 //!     - jobs stamped out with `each`
-//!     - a relocated location
+//!     - a moved location
 //!     - settled keys decided again after a policy change
-//!     - read_only that persist across restarts
+//!     - read-only settings kept across restarts
 //!     - ignore lists
 
 use std::collections::BTreeSet;
@@ -23,7 +23,7 @@ use replica::disk::Local;
 use replica::store::Store;
 use tempfile::TempDir;
 
-/// The events recorded from an engine, each formatted as a `kind job key: text` line.
+/// Events recorded from an engine, each formatted as a `kind job key: text` line.
 type Events = Arc<Mutex<Vec<String>>>;
 
 /// Build an engine from the jobs section of a configuration, keeping state under `tmp` and recording its events.
@@ -62,7 +62,7 @@ fn write(path: impl AsRef<Path>, content: &str) {
     fs::write(path, content).unwrap();
 }
 
-/// The text of a file, or None if it is missing.
+/// Read a file as text, or None if it is missing.
 fn read(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok()
 }
@@ -108,7 +108,7 @@ fn named_locations_keep_their_identity_when_siblings_come_and_go() {
     assert_eq!(read(x.join("a.mdc")).unwrap(), "v1");
     assert_eq!(eng.store.locations_with_records("rules").unwrap(), BTreeSet::from(["dest[x]".to_string(), "source".to_string()]));
 
-    // After location y is added, x keeps its records, so only y is filled from source.
+    // After location y is added, x keeps its records and only y gets the file from source.
     let two = format!("    rules:\n      sides:\n        source: {}/\n        dest: {{ x: {}/, y: {}/ }}\n      flow: \"source -> dest [edit create]\"\n", src.display(), x.display(), y.display());
     let (eng2, events) = engine_with_events(&tmp, &two);
     eng2.cycle(None).unwrap();
@@ -127,11 +127,11 @@ fn a_file_recreated_after_a_deletion_wins_over_the_old_copy() {
     write(b.join("f.txt"), "old");
     let eng = engine(&tmp, &format!("    g:\n      sides: {{ source: {}/, dest: {}/ }}\n      flow: \"source <-> dest [edit]\"\n", a.display(), b.display()));
     eng.cycle(None).unwrap();
-    // The flow has no delete edge, so the deletion stays at source as a tombstone.
+    // With no delete edge in the flow, the deletion stays at source, recorded as deleted.
     fs::remove_file(a.join("f.txt")).unwrap();
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "old");
-    // The recreated file counts as a change at source, so the new content travels to dest.
+    // At source, the recreated file counts as a change. Its new content travels to dest.
     write(a.join("f.txt"), "new");
     eng.cycle(None).unwrap();
     assert_eq!(read(a.join("f.txt")).unwrap(), "new");
@@ -176,15 +176,15 @@ fn actions_fire_once_per_synced_key_and_once_per_changed_cycle() {
     let lines: Vec<String> = read(&log).unwrap().lines().map(str::to_owned).collect();
     assert_eq!(lines, vec!["synced f.txt write dest", "synced g.txt write dest", "changed g"]);
     assert_eq!(count(&events, "action g"), 3);
-    // A cycle with no changes runs no actions.
+    // With no changes, a cycle runs no actions.
     eng.cycle(None).unwrap();
     assert_eq!(read(&log).unwrap().lines().count(), 3);
 }
 
 #[test]
-fn each_stamps_out_independent_jobs_with_their_own_read_only() {
+fn each_stamps_out_independent_jobs_that_can_be_read_only_separately() {
     let tmp = TempDir::new().unwrap();
-    // Each copy gets its own pair of folders, because two jobs that share a folder are reported as overlapping.
+    // Give each copy its own pair of folders, since jobs sharing a folder are reported as overlapping.
     for p in ["alpha", "beta"] {
         write(tmp.path().join(p).join("rules/x.mdc"), "v1");
     }
@@ -212,12 +212,12 @@ fn a_moved_location_starts_over_and_is_reported() {
     let pair = |dest: &PathBuf| format!("    g:\n      sides: {{ source: {}/, dest: {}/ }}\n      flow: \"source <-> dest [edit create]\"\n", a.display(), dest.display());
     let eng = engine(&tmp, &pair(&b));
     eng.cycle(None).unwrap();
-    // dest now points at c, which holds different content. The pattern behind dest has changed, so its old records are dropped and dest starts fresh.
+    // Point dest at c, a folder with different content. Since the pattern behind dest changed, replica drops its old records and dest starts fresh.
     write(c.join("f.txt"), "theirs");
     let (eng2, events) = engine_with_events(&tmp, &pair(&c));
     eng2.cycle(None).unwrap();
     assert_eq!(count(&events, "moved g"), 1, "{:?}", events.lock().unwrap());
-    // c has no records but source does, so the file at c counts as new and takes the content at source.
+    // With no records at c and records at source, the file at c counts as new and takes the content from source.
     assert_eq!(read(c.join("f.txt")).unwrap(), "v1");
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1", "the old location is left alone");
 }
@@ -230,15 +230,15 @@ fn a_policy_change_re_evaluates_settled_keys() {
     let eng = engine(&tmp, &format!("    g:\n      sides: {{ source: {}/, dest: {}/ }}\n      flow: \"source <-> dest [edit]\"\n", a.display(), b.display()));
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
-    assert_eq!(read(b.join("f.txt")), None, "no create edge, so nothing is copied");
-    // The create edge changes the policy fingerprint, so the next cycle decides the settled key again and copies the file.
+    assert_eq!(read(b.join("f.txt")), None, "without a create edge, nothing is copied");
+    // With a create edge added, the policy fingerprint changes. On the next cycle, replica decides the settled key again and copies the file.
     let eng2 = engine(&tmp, &format!("    g:\n      sides: {{ source: {}/, dest: {}/ }}\n      flow: \"source <-> dest [edit create]\"\n", a.display(), b.display()));
     eng2.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1");
 }
 
 #[test]
-fn read_only_persist_across_restarts_and_the_config_can_insist_on_closed() {
+fn read_only_mode_persists_across_restarts_and_the_config_can_force_it_on() {
     let tmp = TempDir::new().unwrap();
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "v1");
@@ -248,12 +248,12 @@ fn read_only_persist_across_restarts_and_the_config_can_insist_on_closed() {
     eng.set_job_read_only("g", true);
     drop(eng);
     let eng2 = engine(&tmp, &yaml);
-    assert!(eng2.read_only.all_read_only() && eng2.read_only.job_flag("g"), "both read_only come back closed");
+    assert!(eng2.read_only.all_read_only() && eng2.read_only.job_flag("g"), "read-only mode comes back on for every job and for g");
     eng2.set_all_read_only(false);
     eng2.set_job_read_only("g", false);
     eng2.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1");
-    // With `read_only: true` in the configuration, the job starts with its read_only closed on each restart, whatever was set before.
+    // With `read_only: true` in the config, the job starts read-only on each restart, whatever was set before.
     let read_only = format!("    g:\n      sides: {{ source: {}/, dest: {}/ }}\n      flow: \"source -> dest [edit create]\"\n      read_only: true\n", a.display(), b.display());
     let eng3 = engine(&tmp, &read_only);
     assert!(eng3.read_only.job_flag("g"));
@@ -313,7 +313,7 @@ fn a_cycle_over_named_jobs_leaves_the_others_alone() {
 }
 
 #[test]
-fn a_location_discovered_under_a_closed_read_only_is_filled_once_the_read_only_opens() {
+fn a_location_found_while_read_only_is_filled_once_writing_resumes() {
     let tmp = TempDir::new().unwrap();
     let projects = tmp.path().join("Projects");
     write(tmp.path().join("rules/main.md"), "v1");
@@ -324,7 +324,7 @@ fn a_location_discovered_under_a_closed_read_only_is_filled_once_the_read_only_o
     ));
     eng.cycle(None).unwrap();
     assert_eq!(read(projects.join("alpha/docs/main.md")).unwrap(), "v1");
-    // A new project appears while the read_only is closed. Its plan is held, and beta must still count as new when the read_only opens.
+    // While read-only mode is on, a new project folder appears. Its plan is blocked. Once read-only mode is off, beta must still count as new.
     eng.set_all_read_only(true);
     fs::create_dir_all(projects.join("beta")).unwrap();
     eng.cycle(None).unwrap();
