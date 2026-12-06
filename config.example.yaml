@@ -1,51 +1,87 @@
-# Copy to config.yaml and adjust. All fields are shown; commented ones are defaults.
+# Copy this file to config.yaml in the same folder and change the paths to your own folders. `replica check` looks for mistakes in it. `replica explain` shows how replica reads each job.
+# Paths must be absolute or start with ~. Under launchd, replica runs with / as its working folder.
 
-state_db: "~/scripts/replica/live/state.db"
-interval: "1m"
+state: ~/scripts/replica/live  # Replica keeps its database, archive, and logs in this folder.
+interval: 1m  # Time between full scans.
+watch: true  # Sync soon after macOS reports a change to a file, as well as on the interval.
+watch_delay: 2s  # Wait this long after the last change before syncing.
+# read_only: false  # Set this to true to start in read-only mode. Replica then checks the folders and shows its plans without changing files. Turn writing on from the dashboard or with `replica read-only off`.
+ignore: ["**/.DS_Store", ".DS_Store"]  # Replica skips files matching these patterns in all jobs. Each pattern matches against the file's path relative to its location.
+archive: { max_size: 100MB }  # When the archive grows past this size, replica deletes old saved versions. It removes the oldest versions of the job with the most archived data first.
 dashboard:
     port: 18516
     recent_events: 200
-    # refresh: 10           # seconds between dashboard refreshes
+    # refresh: 10  # Seconds between page refreshes.
 
-entries:
-    # Defaults copied into every entry below that does not set the same field itself.
-    # {name} expands to the entry's key; any other {field} expands to that entry's field.
-    _:
-        content: "bidirectional"
-        log: "~/scripts/replica/live/logs/{name}.log"
+# Replica fills in each ${name} with the variable's value. A name in plain braces, such as {name}, is a path variable instead. Replica matches it against names on disk.
+vars:
+    projects: ~/Desktop/Projects
 
-    # Two-way sync of .js files between two folders.
-    # An endpoint given as a bare string is a plain root folder.
+# Profiles hold job settings for several jobs to share. Jobs use a profile by giving its name under `profile`. Replica applies the profile named `default` to all jobs. When a job sets a field itself, its own value takes precedence over its profiles.
+profiles:
+    default:
+        log: "${state}/logs/${job}.log"  # ${job} is the job's name.
+    two-way:
+        flow: "source <-> dest [edit create]"  # Edits and new files travel both ways. If you delete a file on one side, replica restores it from the other.
+    mirror:
+        flow: "source -> dest [edit create delete]"  # Edits, new files, and deletions travel from source to dest. Replica reverts edits made at dest.
+
+jobs:
+    # Paths ending in a slash cover the whole folder tree. Each file under one folder pairs with the file at the same path under the other folder. Replica stores that relative path in the variable `path`.
+    # `where` limits a variable to matching values. Here "*.js" keeps JavaScript files at the top level. Use "**/*.js" to include them at any depth.
     mylibrary:
-        source: "~/Desktop/mylibrary"
-        dest: "~/scripts/desktop-library"
-        pattern: "*.js"
-        # content: "bidirectional"    # or: "mirror(source)" for one-way
-        # conflict: "skip"            # or: "newer", "prefer(source)"
-        # on_new: "restrict"          # or: "replicate" to create missing copies
-        # on_delete: "restore"        # or: "propagate", "skip"
-        # sync_times: true
+        profile: two-way
+        sides:
+            source: ~/Desktop/mylibrary/
+            dest: ~/scripts/desktop-library/
+        where: { path: "*.js" }
+        # Brackets list the kinds of change for each arrow: edit, create, delete, or all. Here the job's own flow replaces the flow from its profile.
+        flow: "source <-> dest [edit create]; source -> dest [delete]"  # When you delete a file at source, replica deletes it at dest. A file deleted at dest comes back from source.
+        resolve: "source newer dest"  # When both sides change a file, the newer version wins. With `source > dest`, source wins in all cases.
+        # copy_times: true  # Copy modification times along with the content.
+        # read_only: false  # Set this to true to start this job in read-only mode.
+        # watch: true
 
-    # One file kept in step with a copy that has a different name.
+    # Plain file paths pair a file on one side with a file on the other, whatever their names.
     nginx-default:
-        source: "/etc/nginx/conf.d"
-        dest: { root: "~/Desktop", rename: "nginx-conf.txt" }
+        profile: two-way
+        sides:
+            source: /etc/nginx/conf.d/default.conf
+            dest: ~/Documents/nginx-conf.txt
 
-    # A whole-path template on each side.
-    # Each {hole} matches one path component, and the hole values are the file's shared identity, so the two templates describe the same files under different layouts.
+    # Both sides contain {name}. Replica pairs files with the same value of {name}, such as prose.md and prose/SKILL.md.
     skills:
-        source: "~/scripts/skills/{name}.md"
-        dest: "~/.claude/skills/{name}/SKILL.md"
-        on_new: "replicate"
+        profile: two-way
+        sides:
+            source: ~/scripts/skills/{name}.md
+            dest: ~/.claude/skills/{name}/SKILL.md
 
-    # One file copied into every project folder, rediscovered each cycle.
+    # Sides can list several patterns, or label each pattern as dest does here. Replica treats each pattern as a separate location.
+    cursor-rules:
+        sides:
+            source: ~/scripts/styles/
+            dest:
+                alpha: ${projects}/alpha/.cursor/rules/
+                beta: ${projects}/beta/.cursor/rules/
+        where: { path: "*.mdc" }
+        flow: "source <-> dest [edit create]; source -> dest [delete]"
+
+    # {project} appears only in the dest pattern. With `split: [project]`, dest gets a separate location for each project folder.
     style-guide-all:
-        source: "~/scripts/rules"
-        dest:
-            scan:
-                template: "~/Desktop/Projects/{project}/docs/style"
-                hole: "project"
-                dir: "~/Desktop/Projects"
-        pattern: "main_style.md"
-        content: "mirror(source)"
-        on_new: "replicate"
+        profile: mirror
+        sides:
+            source: ~/scripts/rules/main_style.md
+            dest: "${projects}/{project: [a-z]*}/docs/style/main_style.md"  # [a-z]* leaves out folders such as .git.
+        split: [project]
+
+    # `transform` runs content through a command on its way from one side to another. `on` runs a command after certain events in the job.
+    site-styles:
+        sides:
+            src: ~/scripts/site/styles/{name}.scss
+            out: ~/scripts/site/public/{name}.css
+        flow: "src -> out [edit create delete]"
+        transform:
+            "src -> out": "sassc ${in} ${out}"
+        on:
+            changed: "touch ~/scripts/site/.rebuild"  # Runs once at the end of a sync if this job changed any files.
+            conflict: "osascript -e 'display notification \"${key}\" with title \"replica conflict in ${job}\"'"  # Runs when replica finds a conflict and skips the file.

@@ -1,125 +1,92 @@
 # Replica
 
-Replica is a local file sync service.
-
-A *relation* is a statement that certain files share the same content. Replica checks those files on a timer. When they no longer match, it copies or deletes so they do.
+Replica keeps files in sync between folders on one Mac. You describe each sync as a job in the config file. A job has two or more sides, such as `source` and `dest`, with a folder or a file for each side. Its flow sets the allowed directions for each kind of change: edits, new files, and deletions. Replica watches the folders and copies each change as it happens. Before it overwrites or deletes a file, it saves the old version in an archive. A dashboard in your browser shows what replica is doing.
 
 
-## Relations
-
-A relation has an identifier, labels (and the files those labels point to), an optional glob, and policies.
-
-- Identifier: the relative path that related files share. Two files with the same identifier are treated as the same file.
-- Label and ref: each side of a relation has a *label*, a name you pick (`source`, `dest`, or anything else). A label expands to one or more *refs*: the actual folders or path templates where the files live.
-- Pattern: a glob that picks which relative paths belong to the relation. Non-matching paths are ignored. `*` stops at `/`.
-- Status: whether a file is present, missing, or unreadable right now, compared to the *record* of the last sync: unchanged, edited, appeared, or disappeared.
-- Policy: given that picture, decide which copies and deletes to run.
-
-The *record* remembers how each ref looked just after the last successful sync. Replica detects changes by comparing the live files to that record.
-
-A cycle does this:
-
-1. Expand every label into the folders it currently matches.
-2. Walk those folders and collect identifiers (relative paths that match a label).
-3. For each identifier:
-    - Read the status of each ref.
-    - If everything matches the record, move on.
-    - Otherwise ask the policy for a plan, then apply it.
-
-## Policies
-
-Each relation has four policy fields:
-
-- `content`: `bidirectional` (default) or `mirror(label)`. Bidirectional copies from whichever side changed. If two sides changed in different ways, that is a conflict. `mirror(label)` always copies from the named label.
-- `conflict`: `skip` (default), `newer` (the latest mtime wins), or `prefer(label)`.
-- `on_new`: `restrict` (default: do not create a file at a ref that has never had one) or `replicate`.
-- `on_delete`: `restore` (default: put a deleted file back from a surviving copy), `propagate`, or `skip`.
-
-If you omit them, the defaults are bidirectional edits, skip conflicts, restrict new files, and restore deletions.
-
-## Configuration
-
-[config.example.yaml](config.example.yaml) shows every field. A typical file looks like:
+## Example
 
 ```yaml
-state_db: "~/scripts/replica/live/state.db"
-interval: "1m"
-dashboard:
-    port: 18516
+state: ~/scripts/replica/live
+dashboard: { port: 18516 }
 
-entries:
-    _:
-        content: "bidirectional"
-        log: "~/scripts/replica/live/logs/{name}.log"
-
+jobs:
     mylibrary:
-        source: "~/Desktop/mylibrary"
-        dest: "~/scripts/desktop-library"
-        pattern: "*.js"
-
-    nginx-default:
-        source: "/etc/nginx/conf.d"
-        dest: { root: "~/Desktop", rename: "nginx-conf.txt" }
+        sides:
+            source: ~/Desktop/mylibrary/
+            dest: ~/scripts/desktop-library/
+        flow: "source <-> dest [edit create]"
+        resolve: "source newer dest"
 
     skills:
-        source: "~/scripts/skills/{name}.md"
-        dest: "~/.claude/skills/{name}/SKILL.md"
-        on_new: "replicate"
-
-    style-guide-all:
-        source: "~/scripts/rules"
-        dest:
-            scan:
-                template: "~/Desktop/Projects/{project}/docs/style"
-                hole: "project"
-                dir: "~/Desktop/Projects"
-        pattern: "main_style.md"
-        content: "mirror(source)"
-        on_new: "replicate"
+        sides:
+            source: ~/scripts/skills/{name}.md
+            dest: ~/.claude/skills/{name}/SKILL.md
+        flow: "source -> dest [all]"
 ```
 
-Each key under `entries` is a relation. Any field that is not a reserved word (`pattern`, `content`, `conflict`, `on_new`, `on_delete`, `sync_times`, `log`) is a label. `source` and `dest` are ordinary names, not keywords.
+The `mylibrary` job keeps two folders in sync in both directions. Edits and new files travel either way. If you delete a file on one side, replica restores it from the other side. When both sides change the same file, the newer version wins.
 
-An endpoint (the value of a label) can be:
+The `skills` job copies each `skills/NAME.md` to `NAME/SKILL.md` in one direction, including deletions. If you edit a copy on the `dest` side, replica puts back the version from `source`.
 
-- A bare path string: a single root folder.
-- A path string with `{holes}`: a whole-path template. Each hole matches one path component, and the hole values are the file's identity. Two templates with the same holes describe the same files under different layouts, for example `~/scripts/skills/prose.md` and `~/.claude/skills/prose/SKILL.md`. Every label on such an entry must be a template with the same holes. Files that do not match are ignored, so you usually do not need `pattern:`.
-- A mapping, for the longer forms: `root:` (optionally with `rename:`), `many:` (a list of roots), or `scan:` (one root per directory entry, rediscovered each cycle).
+[config.example.yaml](config.example.yaml) covers the other settings:
 
-The special entry `_` holds defaults. They are copied into every other entry that does not set the same field. Default keys and string values may contain `{placeholders}`, filled from the entry's own string fields plus `{name}` (the entry's key). That is how the `log:` default above gives each entry its own log file. Expansion is recursive: substituted text can introduce more placeholders. An unknown placeholder is left as written. A reference cycle is a load error. Values you write on the entry itself are left alone.
+- variables and profiles
+- split sides, with a separate location for each project folder
+- ignore lists
+- read-only mode
+- shell commands to run after a sync
+- commands to transform content on its way from one side to another
 
-`sync_times: true` (the default) copies the donor's mtime onto the destination after a copy.
+[docs/design.md](docs/design.md) explains how replica decides what to do with each file.
 
-## Running
 
-For development:
+## How to Run
+
+Install replica with Cargo from the repository folder:
 
 ```sh
-cargo run --release -- --config config.yaml  # periodic cycles at the configured interval
-cargo run --release -- --config config.yaml --once  # one cycle, then exit
-cargo test  # unit and end-to-end tests
+cargo install --path .
 ```
 
-As a service: [docs/service-mac.md](docs/service-mac.md) covers installing, controlling, and removing the launchd agent. The dashboard (`http://localhost:<dashboard.port>`) shows every relation and has pause / resume / restart / halt controls. Those controls are ordinary POSTs to the loopback server. `GET /status.json` returns the same state for scripts.
+Cargo puts the `replica` command in `~/.cargo/bin`, a folder on your PATH.
 
-## Layout
+Replica reads its config from `config.yaml` in this folder, the folder you installed it from. Copy the example config there:
 
-- `src/identifier.rs`: relative paths and glob patterns
-- `src/label.rs`: labels, refs, and path templates
-- `src/status.rs`: file snapshots and change classification
-- `src/policy.rs`: decisions (no filesystem access)
-- `src/store.rs`: the record database and the intent journal
-- `src/archive.rs`: preserved copies of overwritten and deleted content
-- `src/engine.rs`: discover, read, decide, apply
-- `src/config.rs`: YAML loading
-- `src/main.rs`: the poll-loop daemon and the dashboard server
-- `src/style.css`, `src/favicon.svg`: dashboard assets, compiled into the binary and served at `/style.css` and `/favicon.svg`
-- `tests/cases.rs`: end-to-end cases covering the original scenarios, templates, defaults, lifecycle, conflicts, crash recovery, and safety guards
-- `docs/`: [todo.md](docs/todo.md), [service-mac.md](docs/service-mac.md). `docs/old/` holds earlier design notes (untracked)
-- `live/` (untracked): the state database and logs of a running installation
+```sh
+cp config.example.yaml config.yaml
+```
+
+In the copy, change the paths to your own folders. Then check it for mistakes:
+
+```sh
+replica check
+```
+
+Once the check passes, start replica:
+
+```sh
+replica start
+```
+
+`replica start` registers replica with launchd, the macOS service manager. From then on, launchd starts replica at each login and restarts it after a crash. `replica stop` stops replica. Replica stays stopped through later logins until the next `replica start`.
+
+Replica reads the config only when it starts. After you edit the config, run `replica check` again, then `replica restart`.
+
+`replica status` shows whether replica is running and what each job is doing. The dashboard at http://localhost:18516 shows the same information in more detail. `replica --help` lists the other commands.
+
+Replica writes its own log to `logs/daemon.err` in the state folder. Each event and error gets a line there with the local time. A job with a `log` setting also writes its events to its own log file.
+
 
 ## Safety
 
-- Every write goes through a temp file in the same directory, then an atomic rename. An intent row is written before the mutation and cleared after commit. If the process dies, the leftover intent is the evidence, and the next start resolves those files again.
-- Creates and deletes also drop a plain-text marker (`<file>.replica.tmp`) next to the change, removed when the operation commits. If you can still read the marker, the operation is running or died partway.
-- If a root folder has records but has suddenly disappeared (unmounted volume, renamed folder), Replica treats it as unavailable and waits. It does not treat the files as a mass deletion, and it does not write into a missing mount.
+Before replica overwrites or deletes a file, it copies the old file into an archive in the state folder. Each job has a history page on the dashboard, where you can download old versions.
+
+Replica writes each file to a temporary file first and then renames it into place. After a crash, the folder holds either the complete old file or the complete new one.
+
+If a folder with synced files disappears, for example when you unmount a drive, replica treats the folder as unavailable. The job waits until the folder comes back, with its records unchanged.
+
+Before you move or rename synced folders by hand, run `replica pause`. Run `replica resume` when the folders are in their new places and the config matches them.
+
+In read-only mode, replica checks the folders and shows its planned changes on the dashboard. It leaves the files as they are. When you try a new config, start in read-only mode. You can set `read_only: true` in the config before `replica start`, or run `replica read-only on` while replica runs. After the planned changes on the dashboard look right, run `replica read-only off` to let replica write. The switch at the top of the dashboard does the same.
+
+You can also make a single job read-only. Put `read_only: true` under that job, or give its name to the command, as in `replica read-only on mylibrary`.

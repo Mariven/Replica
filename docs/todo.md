@@ -1,23 +1,25 @@
 # To do
 
-Ideas carried over from the README, plus items from the earlier notes in `docs/old/` that still need a design decision.
+## Open questions
+
+- Should `changed` actions also run when read-only mode blocks a change? A notification could then say that changes are waiting.
+- Guard against mass deletion: when a sync plans to delete more than some fraction of a job's files, put the job in read-only mode until someone turns writing back on. Replica already treats a missing folder as unavailable. That check handles an unmounted drive. If someone empties a mounted drive by mistake, the check lets the deletions through.
+- When replica finds a conflict at a location and skips the change there, it still updates the record at the change's original location. Should that record keep its old value until someone settles the conflict? The conflict stays open in both cases, since the other locations still disagree.
 
 ## Mechanisms
 
-- Notify-based invalidation (FSEvents / inotify) feeding the same poll loop, for latency shorter than the interval. The earlier notes' rule: the scan is the source of truth, watch events are hints. Correctness must not depend on event delivery.
-- Per-hole value constraints in `path:` templates (`{date:\d+}`-style, for dated logs).
-- A conflict backup directory (write each conflicting variant to `dir/<ident>.<label>.bak` before resolving) and a three-way merge command. Open questions: backup naming and retention, and where the merge base comes from. The earlier notes suggest optionally storing last-synced content per relation, not just its hash.
-- A sweep policy for record rows whose identifiers have been gone for a long time, beyond the current all-missing collection.
-- Force a full re-resolution when a relation's policy changes. The per-instance early exit assumes the policy that committed the record is still in force.
-
-## Safety (from the earlier notes)
-
-- A big-delete threshold: the missing-root guard covers a vanished root, but a root that survives while most of its recorded files disappear still propagates under `on_delete: propagate`. A fraction-based abort (Unison's confirmbigdel) needs a threshold choice and a per-relation override.
-- Bootstrap `seed` as a first-observation policy distinct from `on_new`. The earlier transition table separates them: ignore | seed | replicate. Current restrict / replicate covers the practical cases.
-- Marker files carry a small field set. The earlier full format also listed the log path, database path, donor hash, and policy. Those would have to be passed into the engine's apply path.
-- A DANGER.README dropped beside the state database when it is inconsistent, and an optional per-relation heartbeat file. The earlier notes already flag the heartbeat as risky: always-present markers get learned as noise.
+- Let a split variable take values from a list in the config as well as from folders on disk. A listed folder could then appear as a missing location before anyone creates it.
+- Get the list of existing files from the directory listing, in place of calling stat for each key. If you rename a file on a case-insensitive volume and change only its letter case, replica then sees a deletion plus a new file. With stat, it sees two files with the same inode.
+- Delete the records of a location after it has been gone from both the config and the disk for a long time.
+- Keep the file's last hash in its deletion record. A merge command can then use that content as its base.
+- Add a merge resolver. With `a merge b`, replica runs a three-way merge command on the two versions of a file. The base comes from the last record, including a deletion record.
+- Skip `.git`, `node_modules`, and similar folders by default when splitting a side. The example config leaves them out with a `[a-z]*` constraint.
 
 ## Interface
 
-- Menubar sidecar: a SwiftBar plugin or a small Swift app that polls `/status.json` and posts `/pause`, `/resume`, `/restart`, with reveal-config and open-dashboard items. Kept out of the daemon: an in-process NSStatusItem needs the main thread's event loop, which would invert the process structure for a convenience.
-- Windows port: the engine is portable except path-separator handling in template matching (normalize to forward slashes when turning paths into strings). The service story is Task Scheduler or the windows-service crate. A tray icon has the same event-loop question as the menubar. See docs/service-mac.md for what a service-windows.md would parallel.
+- Make `replica status` list the waiting and blocked keys of each job.
+- Build a menu bar app to poll `/status.json` and post to the control routes.
+- Port replica to Windows:
+    - accept forward slashes in patterns
+    - use Task Scheduler or the `windows-service` crate in place of launchd
+    - add a tray app
