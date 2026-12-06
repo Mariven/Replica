@@ -1,4 +1,4 @@
-//! Helpers that combine the pieces of a configuration. They expand `${name}` variables, merge profiles into relation bodies, read and merge included files, and make a copy of a relation for each combination of its `each` values.
+//! Helpers that combine the pieces of a configuration. They expand `${name}` variables, merge profiles into job bodies, read and merge included files, and make a copy of a job for each combination of its `each` values.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ fn expand_with_stack(text: &str, scope: &BTreeMap<String, String>, lenient: bool
     Ok(out)
 }
 
-/// The relation fields that hold commands. Unknown placeholders in them are left in place until the command runs.
+/// The job fields that hold commands. Unknown placeholders in them are left in place until the command runs.
 const COMMAND_FIELDS: [&str; 2] = ["on", "transform"];
 
 /// Expand variables in each string of a YAML value, including mapping keys. Strings under `on` and `transform` keep unknown placeholders.
@@ -92,12 +92,12 @@ pub fn deep_merge(base: &mut Value, over: &Value) {
     }
 }
 
-/// Merge a relation body over its profiles. The layers are the profile `_` if it exists, then each listed profile in order, then the body itself, and later layers win.
+/// Merge a job body over its profiles. The layers are the profile `_` if it exists, then each listed profile in order, then the body itself, and later layers win.
 /// A profile may list profiles of its own, and these are merged before it. A profile that lists itself, directly or through other profiles, is an error.
 pub fn assemble(body: &Mapping, profiles: &Mapping) -> Result<Mapping> {
     let mut out = Value::Mapping(Mapping::new());
-    if let Some(defaults) = profiles.get("_") {
-        merge_profile("_", defaults, profiles, &mut out, &mut vec!["_".to_owned()])?;
+    if let Some(defaults) = profiles.get("default") {
+        merge_profile("default", defaults, profiles, &mut out, &mut vec!["default".to_owned()])?;
     }
     for name in listed_profiles(body)? {
         let profile = profiles.get(name.as_str()).with_context(|| format!("profile {name:?} is not defined"))?;
@@ -114,7 +114,7 @@ pub fn assemble(body: &Mapping, profiles: &Mapping) -> Result<Mapping> {
 
 /// Merge a profile into `out`, after the profiles it lists. `chain` holds the profiles being merged, so a repeat means a cycle.
 fn merge_profile(name: &str, profile: &Value, profiles: &Mapping, out: &mut Value, chain: &mut Vec<String>) -> Result<()> {
-    let Value::Mapping(map) = profile else { bail!("profile {name:?} must be a mapping of relation fields") };
+    let Value::Mapping(map) = profile else { bail!("profile {name:?} must be a mapping of job fields") };
     for sub in listed_profiles(map)? {
         if chain.contains(&sub) {
             bail!("profile {sub:?} is referenced in a cycle: {}", chain.join(" -> "));
@@ -140,11 +140,11 @@ fn listed_profiles(body: &Mapping) -> Result<Vec<String>> {
     })
 }
 
-/// Make a copy of a relation for each combination of its `each` values. Each copy is named after the relation with its values appended, as in `rules-alpha-x`, and gets those values as variables.
+/// Make a copy of a job for each combination of its `each` values. Each copy is named after the job with its values appended, as in `rules-alpha-x`, and gets those values as variables.
 pub fn stamp(name: &str, body: &Mapping) -> Result<Vec<(String, Mapping, BTreeMap<String, String>)>> {
     let each: BTreeMap<String, Vec<String>> = match body.get("each") {
         None | Some(Value::Null) => BTreeMap::new(),
-        Some(v) => serde_norway::from_value(v.clone()).with_context(|| format!("relation {name:?}: each must map variable names to lists of values"))?,
+        Some(v) => serde_norway::from_value(v.clone()).with_context(|| format!("job {name:?}: each must map variable names to lists of values"))?,
     };
     if each.is_empty() {
         return Ok(vec![(name.to_owned(), body.clone(), BTreeMap::new())]);
@@ -152,7 +152,7 @@ pub fn stamp(name: &str, body: &Mapping) -> Result<Vec<(String, Mapping, BTreeMa
     let mut combos: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
     for (var, values) in &each {
         if values.is_empty() {
-            bail!("relation {name:?}: each.{var} lists no values");
+            bail!("job {name:?}: each.{var} lists no values");
         }
         combos = combos.into_iter().flat_map(|c| values.iter().map(move |v| { let mut c = c.clone(); c.insert(var.clone(), v.clone()); c })).collect();
     }
@@ -190,10 +190,10 @@ pub fn included_files(entry: &str, base: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Merge the vars, profiles, relations, and ignore list of an included file into the main file. A name defined in both files is an error.
+/// Merge the vars, profiles, jobs, and ignore list of an included file into the main file. A name defined in both files is an error.
 pub fn merge_included(main: &mut super::text::FileText, other: super::text::FileText, main_path: &Path, other_path: &Path) -> Result<()> {
     if other.state.is_some() || other.interval.is_some() || other.dashboard.is_some() || !other.include.is_empty() {
-        bail!("included file {} may only set vars, profiles, relations, and ignore", other_path.display());
+        bail!("included file {} may only set vars, profiles, jobs, and ignore", other_path.display());
     }
     for (k, v) in other.vars {
         if main.vars.contains_key(&k) {
@@ -207,17 +207,17 @@ pub fn merge_included(main: &mut super::text::FileText, other: super::text::File
         }
         main.profiles.insert(k, v);
     }
-    for (k, v) in other.relations {
-        if main.relations.contains_key(&k) {
-            bail!("relation {} is defined in both {} and {}", k.as_str().unwrap_or("?"), main_path.display(), other_path.display());
+    for (k, v) in other.jobs {
+        if main.jobs.contains_key(&k) {
+            bail!("job {} is defined in both {} and {}", k.as_str().unwrap_or("?"), main_path.display(), other_path.display());
         }
-        main.relations.insert(k, v);
+        main.jobs.insert(k, v);
     }
     main.ignore.extend(other.ignore);
     Ok(())
 }
 
-/// The keys of `body` that are not in `allowed`. Profiles are checked with this before any relation merges them in.
+/// The keys of `body` that are not in `allowed`. Profiles are checked with this before any job merges them in.
 pub fn unknown_fields(body: &Mapping, allowed: &[&str]) -> BTreeSet<String> {
     body.keys().filter_map(|k| k.as_str()).filter(|k| !allowed.contains(k)).map(str::to_owned).collect()
 }
@@ -236,8 +236,8 @@ mod tests {
 
     #[test]
     fn variables_expand_recursively_and_refuse_cycles_and_unknowns() {
-        let sc = scope(&[("state", "/live"), ("logs", "${state}/logs"), ("relation", "r")]);
-        assert_eq!(expand_vars("${logs}/${relation}.log", &sc).unwrap(), "/live/logs/r.log");
+        let sc = scope(&[("state", "/live"), ("logs", "${state}/logs"), ("job", "r")]);
+        assert_eq!(expand_vars("${logs}/${job}.log", &sc).unwrap(), "/live/logs/r.log");
         assert_eq!(expand_vars("~/x/{name}.md", &sc).unwrap(), "~/x/{name}.md", "path holes pass through");
         assert!(expand_vars("${nope}", &sc).unwrap_err().to_string().contains("undefined variable"));
         let cyc = scope(&[("a", "${b}"), ("b", "${a}")]);
@@ -256,13 +256,13 @@ mod tests {
 
     #[test]
     fn profiles_assemble_in_order_with_defaults_first() {
-        let profiles = yaml("_: { log: default.log, sync_times: false }\ntwo-way: { flow: \"a <-> b\", resolve: mtime }\nloud: { profile: two-way, resolve: \"a > b\" }\n");
-        let body = yaml("profile: loud\nsites: { a: /a/, b: /b/ }\nsync_times: true\n");
+        let profiles = yaml("default: { log: default.log, copy_times: false }\ntwo-way: { flow: \"a <-> b\", resolve: newer }\nloud: { profile: two-way, resolve: \"a > b\" }\n");
+        let body = yaml("profile: loud\nsides: { a: /a/, b: /b/ }\ncopy_times: true\n");
         let out = assemble(&body, &profiles).unwrap();
         assert_eq!(out.get("flow").unwrap().as_str(), Some("a <-> b"));
         assert_eq!(out.get("resolve").unwrap().as_str(), Some("a > b"), "the listing profile overrides the one it lists");
         assert_eq!(out.get("log").unwrap().as_str(), Some("default.log"));
-        assert_eq!(out.get("sync_times").unwrap().as_bool(), Some(true), "the body wins over all of its profiles");
+        assert_eq!(out.get("copy_times").unwrap().as_bool(), Some(true), "the body wins over all of its profiles");
         assert!(out.get("profile").is_none());
         let err = assemble(&yaml("profile: nope\n"), &profiles).unwrap_err().to_string();
         assert!(err.contains("profile \"nope\" is not defined"), "{err}");
@@ -272,28 +272,28 @@ mod tests {
 
     #[test]
     fn each_stamps_out_combinations() {
-        let body = yaml("each: { project: [alpha, beta], side: [x] }\nsites: { a: \"/p/${project}/${side}/\" }\n");
+        let body = yaml("each: { project: [alpha, beta], side: [x] }\nsides: { a: \"/p/${project}/${side}/\" }\n");
         let copies = stamp("rules", &body).unwrap();
         let names: Vec<&str> = copies.iter().map(|(n, _, _)| n.as_str()).collect();
         assert_eq!(names, vec!["rules-alpha-x", "rules-beta-x"]);
         assert!(copies[0].1.get("each").is_none());
         assert_eq!(copies[1].2["project"], "beta");
-        assert_eq!(stamp("plain", &yaml("sites: {}\n")).unwrap().len(), 1);
+        assert_eq!(stamp("plain", &yaml("sides: {}\n")).unwrap().len(), 1);
         assert!(stamp("bad", &yaml("each: { p: [] }\n")).unwrap_err().to_string().contains("lists no values"));
     }
 
     #[test]
     fn includes_resolve_files_and_globs() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path().join("relations");
+        let dir = tmp.path().join("jobs");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.yaml"), "").unwrap();
         std::fs::write(dir.join("b.yaml"), "").unwrap();
         std::fs::write(dir.join("notes.txt"), "").unwrap();
-        let found = included_files("relations/*.yaml", tmp.path()).unwrap();
+        let found = included_files("jobs/*.yaml", tmp.path()).unwrap();
         assert_eq!(found, vec![dir.join("a.yaml"), dir.join("b.yaml")]);
-        assert_eq!(included_files("relations/a.yaml", tmp.path()).unwrap(), vec![dir.join("a.yaml")]);
-        assert!(included_files("relations/zzz.yaml", tmp.path()).unwrap_err().to_string().contains("does not exist"));
+        assert_eq!(included_files("jobs/a.yaml", tmp.path()).unwrap(), vec![dir.join("a.yaml")]);
+        assert!(included_files("jobs/zzz.yaml", tmp.path()).unwrap_err().to_string().contains("does not exist"));
         assert!(included_files("*/x.yaml", tmp.path()).unwrap_err().to_string().contains("file name alone"));
     }
 }

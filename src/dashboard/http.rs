@@ -152,9 +152,9 @@ pub fn post_allowed(req: &Request, port: u16) -> Result<(), String> {
             return Err(format!("POST refused: Origin {origin:?} is not this dashboard"));
         }
     }
-    if let Some(site) = req.header("sec-fetch-site") {
-        if !matches!(site, "same-origin" | "none") {
-            return Err(format!("POST refused: Sec-Fetch-Site {site:?}"));
+    if let Some(side) = req.header("sec-fetch-site") {
+        if !matches!(side, "same-origin" | "none") {
+            return Err(format!("POST refused: Sec-Fetch-Site {side:?}"));
         }
     }
     Ok(())
@@ -229,10 +229,10 @@ mod tests {
 
     #[test]
     fn requests_parse_headers_and_query() {
-        let req = Request::parse("POST /gate?rel=a%20b&to=closed HTTP/1.1\r\nHost: localhost:18516\r\nOrigin: http://localhost:18516\r\n\r\n").unwrap();
+        let req = Request::parse("POST /read_only?job=a%20b&to=closed HTTP/1.1\r\nHost: localhost:18516\r\nOrigin: http://localhost:18516\r\n\r\n").unwrap();
         assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/gate");
-        assert_eq!(req.param("rel").as_deref(), Some("a b"));
+        assert_eq!(req.path, "/read_only");
+        assert_eq!(req.param("job").as_deref(), Some("a b"));
         assert_eq!(req.param("to").as_deref(), Some("closed"));
         assert_eq!(req.header("host"), Some("localhost:18516"));
         assert!(Request::parse("").is_none());

@@ -1,4 +1,4 @@
-//! File operations for the engine. The engine lists, reads, writes, and removes files through the `Medium` trait instead of calling the filesystem directly. `Local`, for the local filesystem, is the only implementation. The trait is there so that a remote one can be added without changing the engine.
+//! File operations for the engine. The engine lists, reads, writes, and removes files through the `Disk` trait instead of calling the filesystem directly. `Local`, for the local filesystem, is the only implementation. The trait is there so that a remote one can be added without changing the engine.
 //!
 //! A write goes to a temporary file in the target's directory, is synced, and is then renamed over the target. After a crash the target holds either the old file or the complete new one.
 //! Before a file is created or deleted, a marker file is placed beside it with a note for anyone who finds it after a crash. Directory walks skip markers.
@@ -22,7 +22,7 @@ const NAME_MAX: usize = 255;
 pub enum EntryKind {
     File,
     Dir,
-    /// Symbolic links, sockets, devices, and anything else that is neither a file nor a directory. Walks skip these entries, but a replica path of this kind counts as unreadable.
+    /// Symbolic links, sockets, devices, and anything else that is neither a file nor a directory. Walks skip these entries, but a location path of this kind counts as unreadable.
     Other,
 }
 
@@ -50,7 +50,7 @@ pub struct Written {
 }
 
 /// The file operations the engine uses.
-pub trait Medium: Send + Sync {
+pub trait Disk: Send + Sync {
     /// Entries of a directory. A missing directory lists as empty, but any other failure is returned as an error.
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>>;
     /// Metadata of a path, or None if nothing is there.
@@ -84,7 +84,7 @@ fn kind_of(ty: fs::FileType) -> EntryKind {
     if ty.is_file() { EntryKind::File } else if ty.is_dir() { EntryKind::Dir } else { EntryKind::Other }
 }
 
-impl Medium for Local {
+impl Disk for Local {
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>> {
         let read = match fs::read_dir(dir) {
             Ok(r) => r,

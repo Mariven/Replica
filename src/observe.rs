@@ -13,33 +13,33 @@ pub struct Snapshot {
     pub hash: Hash,
 }
 
-/// The database's record for a key at a replica.
+/// The database's record for a key at a location.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Basis {
-    /// The daemon has no record of the key at this replica.
+pub enum Recorded {
+    /// The daemon has no record of the key at this location.
     None,
     /// The file is recorded as deleted here, because the daemon deleted it or found it missing after a sync.
-    Tombstone,
+    Deleted,
     /// The file as it was after the last sync.
     Snapshot(Snapshot),
 }
 
-impl Basis {
+impl Recorded {
     /// The recorded snapshot, if there is one.
     pub fn snapshot(&self) -> Option<&Snapshot> {
         match self {
-            Basis::Snapshot(s) => Some(s),
+            Recorded::Snapshot(s) => Some(s),
             _ => None,
         }
     }
 
-    /// True if the daemon has a snapshot or a tombstone for this replica.
+    /// True if the daemon has a snapshot or a tombstone for this location.
     pub fn is_recorded(&self) -> bool {
-        !matches!(self, Basis::None)
+        !matches!(self, Recorded::None)
     }
 }
 
-/// The state of a key's file at a replica, as a cycle finds it on disk.
+/// The state of a key's file at a location, as a cycle finds it on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observation {
     Present(Snapshot),
@@ -62,12 +62,12 @@ impl Observation {
     }
 }
 
-/// How the file at a replica changed between its basis and this cycle's observation.
+/// How the file at a location changed between its recorded and this cycle's observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transition {
     Unchanged,
     Edited,
-    /// The file is present but has no record. If another replica of the key has a record, this one conforms to its peers. Otherwise it proposes its own content.
+    /// The file is present but has no record. If another location of the key has a record, this one conforms to its peers. Otherwise it proposes its own content.
     Appeared,
     /// The file is present where a tombstone is recorded. It counts as an edit, since the file was deleted here and then put back.
     Recreated,
@@ -75,16 +75,16 @@ pub enum Transition {
     Unreadable,
 }
 
-/// The transition from a recorded basis to what the cycle observed.
-pub fn classify(basis: &Basis, observation: &Observation) -> Transition {
-    match (basis, observation) {
+/// The transition from a recorded recorded to what the cycle observed.
+pub fn classify(recorded: &Recorded, observation: &Observation) -> Transition {
+    match (recorded, observation) {
         (_, Observation::Unreadable(_)) => Transition::Unreadable,
-        (Basis::None, Observation::Missing) => Transition::Unchanged,
-        (Basis::None, Observation::Present(_)) => Transition::Appeared,
-        (Basis::Tombstone, Observation::Missing) => Transition::Unchanged,
-        (Basis::Tombstone, Observation::Present(_)) => Transition::Recreated,
-        (Basis::Snapshot(_), Observation::Missing) => Transition::Disappeared,
-        (Basis::Snapshot(r), Observation::Present(s)) => if r.hash == s.hash { Transition::Unchanged } else { Transition::Edited },
+        (Recorded::None, Observation::Missing) => Transition::Unchanged,
+        (Recorded::None, Observation::Present(_)) => Transition::Appeared,
+        (Recorded::Deleted, Observation::Missing) => Transition::Unchanged,
+        (Recorded::Deleted, Observation::Present(_)) => Transition::Recreated,
+        (Recorded::Snapshot(_), Observation::Missing) => Transition::Disappeared,
+        (Recorded::Snapshot(r), Observation::Present(s)) => if r.hash == s.hash { Transition::Unchanged } else { Transition::Edited },
     }
 }
 
@@ -120,16 +120,16 @@ mod tests {
 
     #[test]
     fn classify_covers_each_basis_and_observation_pair() {
-        assert_eq!(classify(&Basis::None, &Observation::Missing), Transition::Unchanged);
-        assert_eq!(classify(&Basis::None, &Observation::Present(snap(1))), Transition::Appeared);
-        assert_eq!(classify(&Basis::Tombstone, &Observation::Missing), Transition::Unchanged);
-        assert_eq!(classify(&Basis::Tombstone, &Observation::Present(snap(1))), Transition::Recreated);
-        assert_eq!(classify(&Basis::Snapshot(snap(1)), &Observation::Missing), Transition::Disappeared);
-        assert_eq!(classify(&Basis::Snapshot(snap(1)), &Observation::Present(snap(1))), Transition::Unchanged);
-        assert_eq!(classify(&Basis::Snapshot(snap(1)), &Observation::Present(snap(2))), Transition::Edited);
-        // A file that cannot be read is Unreadable whatever its basis.
-        assert_eq!(classify(&Basis::None, &Observation::Unreadable("denied".into())), Transition::Unreadable);
-        assert_eq!(classify(&Basis::Snapshot(snap(1)), &Observation::Unreadable("denied".into())), Transition::Unreadable);
+        assert_eq!(classify(&Recorded::None, &Observation::Missing), Transition::Unchanged);
+        assert_eq!(classify(&Recorded::None, &Observation::Present(snap(1))), Transition::Appeared);
+        assert_eq!(classify(&Recorded::Deleted, &Observation::Missing), Transition::Unchanged);
+        assert_eq!(classify(&Recorded::Deleted, &Observation::Present(snap(1))), Transition::Recreated);
+        assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Missing), Transition::Disappeared);
+        assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Present(snap(1))), Transition::Unchanged);
+        assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Present(snap(2))), Transition::Edited);
+        // A file that cannot be read is Unreadable whatever its recorded.
+        assert_eq!(classify(&Recorded::None, &Observation::Unreadable("denied".into())), Transition::Unreadable);
+        assert_eq!(classify(&Recorded::Snapshot(snap(1)), &Observation::Unreadable("denied".into())), Transition::Unreadable);
     }
 
     #[test]

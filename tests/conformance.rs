@@ -1,5 +1,5 @@
 //! End-to-end tests of the core sync scenarios, run over temporary folders. The tests named case_1 to case_5 cover the use cases the project was built for: two folders both ways, a renamed file, a mirror into fixed folders, discovered fan-out, and a path rewrite.
-//! Each test loads relations from YAML and builds an engine over a fresh state database. It then runs cycles and checks the files, records, report, and events.
+//! Each test loads jobs from YAML and builds an engine over a fresh state database. It then runs cycles and checks the files, records, report, and events.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,11 +8,11 @@ use std::time::{Duration, SystemTime};
 
 use replica::blobs::Blobs;
 use replica::config::{self, Loaded};
-use replica::engine::{Engine, RelationState};
+use replica::engine::{Engine, JobState};
 use replica::event::{Event, Hook};
-use replica::medium::Local;
+use replica::disk::Local;
 use replica::observe::hex;
-use replica::site::Key;
+use replica::side::Key;
 use replica::store::Store;
 use tempfile::TempDir;
 
@@ -29,34 +29,34 @@ fn load_error(yaml: &str) -> String {
     }
 }
 
-/// Build an engine over relations given as YAML, with the state database and blob store inside the temporary directory.
-fn engine(tmp: &TempDir, relations_yaml: &str) -> Engine {
-    engine_with_events(tmp, relations_yaml).0
+/// Build an engine over jobs given as YAML, with the state database and blob store inside the temporary directory.
+fn engine(tmp: &TempDir, jobs_yaml: &str) -> Engine {
+    engine_with_events(tmp, jobs_yaml).0
 }
 
-/// Events recorded from an engine, each as a `kind relation key: text` line.
+/// Events recorded from an engine, each as a `kind job key: text` line.
 type Events = Arc<Mutex<Vec<String>>>;
 
-/// Build an engine over the relations, with a hook that records each event it emits.
-fn engine_with_events(tmp: &TempDir, relations_yaml: &str) -> (Engine, Events) {
-    let loaded = load(&format!("relations:\n{relations_yaml}")).unwrap();
+/// Build an engine over the jobs, with a hook that records each event it emits.
+fn engine_with_events(tmp: &TempDir, jobs_yaml: &str) -> (Engine, Events) {
+    let loaded = load(&format!("jobs:\n{jobs_yaml}")).unwrap();
     let seen: Events = Arc::default();
     let sink = seen.clone();
     let hook: Hook = Box::new(move |e: &Event| {
-        sink.lock().unwrap().push(format!("{} {} {}: {}", e.kind(), e.relation(), e.key(), e.text()));
+        sink.lock().unwrap().push(format!("{} {} {}: {}", e.kind(), e.job(), e.key(), e.text()));
     });
     (build(tmp, &tmp.path().join("state.db"), loaded, vec![hook]), seen)
 }
 
-/// Build an engine on the local filesystem from loaded relations, with its store at `db`, its blob store inside the temporary directory, and the temporary directory as its working directory.
+/// Build an engine on the local filesystem from loaded jobs, with its store at `db`, its blob store inside the temporary directory, and the temporary directory as its working directory.
 fn build(tmp: &TempDir, db: &Path, loaded: Loaded, hooks: Vec<Hook>) -> Engine {
-    let blobs = Blobs { dir: tmp.path().join("blobs"), cap: 1 << 20 };
-    Engine::new(Store::open(db).unwrap(), blobs, Box::new(Local), loaded.relations, hooks, tmp.path().to_path_buf())
+    let blobs = Blobs { dir: tmp.path().join("blobs"), max_size: 1 << 20 };
+    Engine::new(Store::open(db).unwrap(), blobs, Box::new(Local), loaded.jobs, hooks, tmp.path().to_path_buf())
 }
 
-/// YAML for a relation with folder `a` as its `source` site, folder `b` as its `dest` site, and the given flow. Callers can append more fields at the same indentation.
+/// YAML for a job with folder `a` as its `source` side, folder `b` as its `dest` side, and the given flow. Callers can append more fields at the same indentation.
 fn pair(name: &str, a: &Path, b: &Path, flow: &str) -> String {
-    format!("    {name}:\n      sites: {{ source: \"{}/\", dest: \"{}/\" }}\n      flow: \"{flow}\"\n", a.display(), b.display())
+    format!("    {name}:\n      sides: {{ source: \"{}/\", dest: \"{}/\" }}\n      flow: \"{flow}\"\n", a.display(), b.display())
 }
 
 /// Write text to a path, creating parent directories as needed.
@@ -81,9 +81,9 @@ fn count(events: &Events, prefix: &str) -> usize {
     events.lock().unwrap().iter().filter(|l| l.starts_with(prefix)).count()
 }
 
-/// The display names of a relation's replicas, in the order the report lists them.
-fn replica_names(eng: &Engine, relation: usize) -> Vec<String> {
-    eng.report().relations[relation].replicas.iter().map(|r| r.name.clone()).collect()
+/// The display names of a job's locations, in the order the report lists them.
+fn location_names(eng: &Engine, job: usize) -> Vec<String> {
+    eng.report().jobs[job].locations.iter().map(|r| r.name.clone()).collect()
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn case_1_two_folders_bidirectional() {
     write(b.join("util.js"), "util");
 
     let eng = engine(&tmp, &format!(
-        "    mylibrary:\n      sites: {{ source: \"{}/\", dest: \"{}/\" }}\n      where: {{ path: \"*.js\" }}\n      flow: \"source <-> dest [edit]\"\n",
+        "    mylibrary:\n      sides: {{ source: \"{}/\", dest: \"{}/\" }}\n      where: {{ path: \"*.js\" }}\n      flow: \"source <-> dest [edit]\"\n",
         a.display(), b.display()
     ));
 
@@ -121,9 +121,9 @@ fn case_2_rename_via_two_literal_files() {
     let (conf_dir, desk) = (tmp.path().join("nginx/conf.d"), tmp.path().join("Desktop"));
     write(conf_dir.join("default.conf"), "server {}");
 
-    // Each site is a single file, so two files with different names are related.
+    // Each side is a single file, so two files with different names are related.
     let eng = engine(&tmp, &format!(
-        "    nginx-default:\n      sites: {{ source: \"{}/default.conf\", dest: \"{}/nginx-conf.txt\" }}\n      flow: \"source <-> dest [edit]\"\n",
+        "    nginx-default:\n      sides: {{ source: \"{}/default.conf\", dest: \"{}/nginx-conf.txt\" }}\n      flow: \"source <-> dest [edit]\"\n",
         conf_dir.display(), desk.display()
     ));
 
@@ -149,10 +149,10 @@ fn case_3_explicit_fan_out_mirror() {
         write(p.join("main_style.md"), "v1");
     }
 
-    // The dest site lists several patterns, and each becomes a replica labeled with its pattern text.
+    // The dest side lists several patterns, and each becomes a location labeled with its pattern text.
     let listed: Vec<String> = projects.iter().map(|p| format!("          - \"{}/main_style.md\"", p.display())).collect();
     let eng = engine(&tmp, &format!(
-        "    style-guide:\n      sites:\n        source: \"{}/main_style.md\"\n        dest:\n{}\n      flow: \"source -> dest [edit]\"\n",
+        "    style-guide:\n      sides:\n        source: \"{}/main_style.md\"\n        dest:\n{}\n      flow: \"source -> dest [edit]\"\n",
         rules.display(), listed.join("\n")
     ));
 
@@ -163,21 +163,21 @@ fn case_3_explicit_fan_out_mirror() {
         assert_eq!(read(p.join("main_style.md")).unwrap(), "v2");
     }
 
-    // An edit at a dest replica has no edge to leave by, so it is reverted to the source content.
+    // An edit at a dest location has no edge to leave by, so it is reverted to the source content.
     write(projects[1].join("main_style.md"), "local heresy");
     eng.cycle(None).unwrap();
     assert_eq!(read(projects[1].join("main_style.md")).unwrap(), "v2");
 
-    // Replicas of the same site are named by their label, which here is the pattern as written in the configuration.
+    // Locations of the same side are named by their label, which here is the pattern as written in the configuration.
     let mut expected = vec!["source".to_string()];
     expected.extend(projects.iter().map(|p| format!("dest ({}/main_style.md)", p.display())));
-    assert_eq!(replica_names(&eng, 0), expected);
+    assert_eq!(location_names(&eng, 0), expected);
 }
 
-/// YAML for the case 4 relation, which copies a single source file into each project folder under `projects_dir`.
+/// YAML for the case 4 job, which copies a single source file into each project folder under `projects_dir`.
 fn style_guide_fan_out(rules: &Path, projects_dir: &Path) -> String {
     format!(
-        "    style-guide-all:\n      sites:\n        source: \"{}/main_style.md\"\n        dest: \"{}/{{project}}/docs/style/main_style.md\"\n      fanout: [project]\n      flow: \"source -> dest [edit create]\"\n",
+        "    style-guide-all:\n      sides:\n        source: \"{}/main_style.md\"\n        dest: \"{}/{{project}}/docs/style/main_style.md\"\n      split: [project]\n      flow: \"source -> dest [edit create]\"\n",
         rules.display(), projects_dir.display()
     )
 }
@@ -193,7 +193,7 @@ fn case_4_discovered_fan_out() {
         write(projects_dir.join(p).join("docs/style/main_style.md"), "old");
     }
 
-    // The fanout variable matches each folder under Projects, giving a replica per project.
+    // The split variable matches each folder under Projects, giving a location per project.
     let eng = engine(&tmp, &style_guide_fan_out(&rules, &projects_dir));
 
     eng.cycle(None).unwrap();
@@ -206,8 +206,8 @@ fn case_4_discovered_fan_out() {
     eng.cycle(None).unwrap();
     assert_eq!(read(projects_dir.join("screamio/docs/style/main_style.md")).unwrap(), "v1");
 
-    // Fanout replicas are named by the value of the fanout variable.
-    assert_eq!(replica_names(&eng, 0), vec!["source", "dest (bouncer)", "dest (duckmaster)", "dest (screamio)"]);
+    // Split locations are named by the value of the split variable.
+    assert_eq!(location_names(&eng, 0), vec!["source", "dest (bouncer)", "dest (duckmaster)", "dest (screamio)"]);
 }
 
 #[test]
@@ -219,7 +219,7 @@ fn case_4_discovered_fan_out_seeds_the_projects_present_at_start() {
     for p in ["bouncer", "duckmaster"] {
         write(projects_dir.join(p).join("docs/style/main_style.md"), "old");
     }
-    // A project folder without a docs folder still gets a replica, because the variable matches the folders directly under Projects.
+    // A project folder without a docs folder still gets a location, because the variable matches the folders directly under Projects.
     fs::create_dir_all(projects_dir.join("screamio")).unwrap();
 
     // The first cycle copies the source content into each project. screamio has no file yet, so it gets one over the create edge.
@@ -238,8 +238,8 @@ fn case_4_discovered_fan_out_seeds_the_projects_present_at_start() {
         assert_eq!(read(projects_dir.join(p).join("docs/style/main_style.md")).unwrap(), "v2");
     }
 
-    // Fanout replicas are named by the value of the fanout variable and listed in folder order.
-    assert_eq!(replica_names(&eng, 0), vec!["source", "dest (bouncer)", "dest (duckmaster)", "dest (screamio)"]);
+    // Split locations are named by the value of the split variable and listed in folder order.
+    assert_eq!(location_names(&eng, 0), vec!["source", "dest (bouncer)", "dest (duckmaster)", "dest (screamio)"]);
 }
 
 #[test]
@@ -252,14 +252,14 @@ fn case_5_path_template_rewrite() {
     write(flat.join("notes.txt"), "not a skill");
 
     let eng = engine(&tmp, &format!(
-        "    skills:\n      sites: {{ source: \"{}/{{name}}.md\", dest: \"{}/{{name}}/SKILL.md\" }}\n      flow: \"source <-> dest [edit create]\"\n",
+        "    skills:\n      sides: {{ source: \"{}/{{name}}.md\", dest: \"{}/{{name}}/SKILL.md\" }}\n      flow: \"source <-> dest [edit create]\"\n",
         flat.display(), nested.display()
     ));
 
     // The value of `{name}` from a source file name is substituted into the nested dest pattern.
     eng.cycle(None).unwrap();
     assert_eq!(read(nested.join("humanizer/SKILL.md")).unwrap(), "no em dashes");
-    // The text file does not match `{name}.md`, so it is not a key of the relation.
+    // The text file does not match `{name}.md`, so it is not a key of the job.
     assert_eq!(read(nested.join("notes.txt")), None);
 
     // Edits travel between the flat and nested names in both directions.
@@ -270,12 +270,12 @@ fn case_5_path_template_rewrite() {
     eng.cycle(None).unwrap();
     assert_eq!(read(flat.join("prose.md")).unwrap(), "write plainly, v3");
 
-    // A variable on only some sites is rejected with an error that names it.
-    let err = load_error("relations:\n    bad:\n      sites: { a: \"/x/{name}.md\", b: \"/y/{other}/f.md\" }\n      flow: \"a <-> b\"\n");
+    // A variable on only some sides is rejected with an error that names it.
+    let err = load_error("jobs:\n    bad:\n      sides: { a: \"/x/{name}.md\", b: \"/y/{other}/f.md\" }\n      flow: \"a <-> b\"\n");
     assert!(err.contains("{name}") || err.contains("{other}"), "unexpected error: {err}");
 
     // A `{name}` pattern paired with a whole folder is rejected for the same reason.
-    assert!(load("relations:\n    bad2:\n      sites: { a: \"/x/{name}.md\", b: \"/y/\" }\n      flow: \"a <-> b\"\n").is_err());
+    assert!(load("jobs:\n    bad2:\n      sides: { a: \"/x/{name}.md\", b: \"/y/\" }\n      flow: \"a <-> b\"\n").is_err());
 }
 
 #[test]
@@ -290,10 +290,10 @@ fn lifecycle_create_restore_and_propagate() {
 
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("only-here.txt")), None);
-    // With no create edge, only-here.txt stays where it is and the relation still counts as in sync.
+    // With no create edge, only-here.txt stays where it is and the job still counts as in sync.
     let report = eng.report();
-    assert_eq!(report.relations[0].state(false), RelationState::InSync);
-    assert!(!report.relations[0].rows.iter().find(|r| r.key == "only-here.txt").unwrap().needs_attention());
+    assert_eq!(report.jobs[0].state(false), JobState::InSync);
+    assert!(!report.jobs[0].rows.iter().find(|r| r.key == "only-here.txt").unwrap().needs_attention());
 
     // Without a create edge, a deleted copy stays deleted.
     fs::remove_file(b.join("f.txt")).unwrap();
@@ -337,7 +337,7 @@ fn conflict_skips_without_a_rule_and_mtime_breaks_the_tie() {
     assert_eq!(read(b.join("f.txt")).unwrap(), "from b");
 
     // With an mtime rule, the newer file wins.
-    let eng2 = engine(&tmp, &format!("{}      resolve: \"source mtime dest\"\n", pair("g2", &a, &b, "source <-> dest [edit]")));
+    let eng2 = engine(&tmp, &format!("{}      resolve: \"source newer dest\"\n", pair("g2", &a, &b, "source <-> dest [edit]")));
     set_mtime(a.join("f.txt"), 1_000);
     set_mtime(b.join("f.txt"), 2_000);
     eng2.cycle(None).unwrap();
@@ -355,7 +355,7 @@ fn unsettled_conflict_persists_while_the_rest_syncs() {
     let (a, b, c, d) = (&dirs[0], &dirs[1], &dirs[2], &dirs[3]);
 
     let (eng, events) = engine_with_events(&tmp, &format!(
-        "    quad:\n      sites: {{ a: \"{}/\", b: \"{}/\", c: \"{}/\", d: \"{}/\" }}\n      flow: \"a -> b [edit]; {{a, c}} -> d [edit]\"\n",
+        "    quad:\n      sides: {{ a: \"{}/\", b: \"{}/\", c: \"{}/\", d: \"{}/\" }}\n      flow: \"a -> b [edit]; {{a, c}} -> d [edit]\"\n",
         a.display(), b.display(), c.display(), d.display()
     ));
     eng.cycle(None).unwrap();
@@ -371,10 +371,10 @@ fn unsettled_conflict_persists_while_the_rest_syncs() {
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     let report = eng.report();
-    let row = report.relations[0].rows.iter().find(|r| r.key == "f.txt").unwrap();
+    let row = report.jobs[0].rows.iter().find(|r| r.key == "f.txt").unwrap();
     assert!(row.note.as_deref().unwrap_or("").contains("conflict"), "note: {:?}", row.note);
     assert!(row.needs_attention());
-    assert_eq!(report.relations[0].state(false), RelationState::Awaiting(1));
+    assert_eq!(report.jobs[0].state(false), JobState::Waiting(1));
     assert_eq!(read(d.join("f.txt")).unwrap(), "base");
     // The conflict is reported once, when it first appears.
     assert_eq!(count(&events, "skipped quad f.txt"), 1, "{:?}", events.lock().unwrap());
@@ -384,9 +384,9 @@ fn unsettled_conflict_persists_while_the_rest_syncs() {
     eng.cycle(None).unwrap();
     assert_eq!(read(d.join("f.txt")).unwrap(), "from a");
     let report = eng.report();
-    let row = report.relations[0].rows.iter().find(|r| r.key == "f.txt").unwrap();
+    let row = report.jobs[0].rows.iter().find(|r| r.key == "f.txt").unwrap();
     assert_eq!(row.note, None);
-    assert_eq!(report.relations[0].state(false), RelationState::InSync);
+    assert_eq!(report.jobs[0].state(false), JobState::InSync);
 }
 
 #[test]
@@ -401,10 +401,10 @@ fn self_writes_do_not_churn() {
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
     // Each resolved event carries its plan text. The first cycle found two identical files and only recorded them.
-    let resolved: Vec<String> = events.lock().unwrap().iter().filter(|l| l.starts_with("resolved")).cloned().collect();
+    let resolved: Vec<String> = events.lock().unwrap().iter().filter(|l| l.starts_with("synced")).cloned().collect();
     assert_eq!(resolved, vec![
-        "resolved g f.txt: resolved: records aligned, no files changed",
-        "resolved g f.txt: resolved: copy source -> dest",
+        "synced g f.txt: synced: records aligned, no files changed",
+        "synced g f.txt: synced: copy source -> dest",
     ]);
 
     // The copy at dest matches its record on later cycles, so it is left alone.
@@ -424,7 +424,7 @@ fn stale_intent_is_reported_and_instance_resolves_fresh() {
     write(b.join("f.txt"), "v1");
 
     let db = tmp.path().join("state.db");
-    let yaml = format!("relations:\n{}", pair("g", &a, &b, "source <-> dest [edit]"));
+    let yaml = format!("jobs:\n{}", pair("g", &a, &b, "source <-> dest [edit]"));
 
     {
         let eng = build(&tmp, &db, load(&yaml).unwrap(), vec![]);
@@ -438,7 +438,7 @@ fn stale_intent_is_reported_and_instance_resolves_fresh() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen2 = seen.clone();
     let hook: Hook = Box::new(move |e: &Event| {
-        if let Event::StaleIntent { key, .. } = e {
+        if let Event::Interrupted { key, .. } = e {
             seen2.lock().unwrap().push(key.clone());
         }
     });
@@ -453,16 +453,16 @@ fn stale_intent_is_reported_and_instance_resolves_fresh() {
 }
 
 #[test]
-fn arbitrary_site_names_beyond_source_and_dest() {
+fn arbitrary_side_names_beyond_source_and_dest() {
     let tmp = TempDir::new().unwrap();
     let (a, b, c) = (tmp.path().join("a"), tmp.path().join("b"), tmp.path().join("c"));
     write(a.join("f.txt"), "v1");
     write(b.join("f.txt"), "v1");
     write(c.join("f.txt"), "v1");
 
-    // Sites can have any name, even one starting with a dollar sign. The flow lists two of them in braces.
+    // Sides can have any name, even one starting with a dollar sign. The flow lists two of them in braces.
     let eng = engine(&tmp, &format!(
-        "    tri:\n      sites:\n        first: \"{}/\"\n        second: \"{}/\"\n        \"$backup\": \"{}/\"\n      flow: \"first -> {{second, $backup}} [edit]\"\n",
+        "    tri:\n      sides:\n        first: \"{}/\"\n        second: \"{}/\"\n        \"$backup\": \"{}/\"\n      flow: \"first -> {{second, $backup}} [edit]\"\n",
         a.display(), b.display(), c.display()
     ));
     eng.cycle(None).unwrap();
@@ -471,18 +471,18 @@ fn arbitrary_site_names_beyond_source_and_dest() {
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2");
     assert_eq!(read(c.join("f.txt")).unwrap(), "v2");
 
-    // The loader rejects a flow that names an undeclared site, a relation with no flow, and an unknown field.
+    // The loader rejects a flow that names an undeclared side, a job with no flow, and an unknown field.
     let rejects = |yaml: &str, needle: &str| {
         let err = load_error(yaml);
         assert!(err.contains(needle), "unexpected error: {err}");
     };
-    rejects("relations:\n    bad:\n      sites: { x: /tmp/x/, y: /tmp/y/ }\n      flow: \"x -> z\"\n", "undeclared");
-    rejects("relations:\n    idle:\n      sites: { x: /tmp/x/, y: /tmp/y/ }\n      resolve: \"x > y\"\n", "carries nothing");
-    rejects("relations:\n    old:\n      sites: { x: /tmp/x/, y: /tmp/y/ }\n      flow: \"x <-> y\"\n      content: bidirectional\n", "unknown field");
+    rejects("jobs:\n    bad:\n      sides: { x: /tmp/x/, y: /tmp/y/ }\n      flow: \"x -> z\"\n", "undeclared");
+    rejects("jobs:\n    idle:\n      sides: { x: /tmp/x/, y: /tmp/y/ }\n      resolve: \"x > y\"\n", "carries nothing");
+    rejects("jobs:\n    old:\n      sides: { x: /tmp/x/, y: /tmp/y/ }\n      flow: \"x <-> y\"\n      content: bidirectional\n", "unknown field");
 }
 
 #[test]
-fn gate_holds_writes_and_reports_the_plan() {
+fn read_only_holds_writes_and_reports_the_plan() {
     let tmp = TempDir::new().unwrap();
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "v1");
@@ -491,48 +491,48 @@ fn gate_holds_writes_and_reports_the_plan() {
     let (eng, events) = engine_with_events(&tmp, &pair("g", &a, &b, "source <-> dest [edit]"));
     eng.cycle(None).unwrap();
 
-    // While the global gate is closed, the plan is computed and reported, but dest keeps its old content.
-    eng.gates.set_global(true);
+    // While the global read_only is closed, the plan is computed and reported, but dest keeps its old content.
+    eng.read_only.set_global(true);
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1");
     // The held plan is reported once, even though three cycles held it.
-    assert_eq!(count(&events, "held g f.txt"), 1, "{:?}", events.lock().unwrap());
+    assert_eq!(count(&events, "blocked g f.txt"), 1, "{:?}", events.lock().unwrap());
 
     // The report shows the held plan on the row for f.txt.
     let report = eng.report();
-    let row = report.relations[0].rows.iter().find(|r| r.key == "f.txt").unwrap();
+    let row = report.jobs[0].rows.iter().find(|r| r.key == "f.txt").unwrap();
     assert_eq!(row.plan.len(), 1);
     assert_eq!(row.plan_text, "copy source -> dest");
-    assert_eq!(report.relations[0].state(true), RelationState::Held(1));
+    assert_eq!(report.jobs[0].state(true), JobState::Blocked(1));
 
-    // After the gate opens, the next cycle applies the held write.
-    eng.gates.set_global(false);
+    // After the read_only opens, the next cycle applies the held write.
+    eng.read_only.set_global(false);
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2");
-    // A new edit under a closed gate is reported as held again, because the earlier hold was resolved.
-    eng.gates.set_global(true);
+    // A new edit under a closed read_only is reported as held again, because the earlier hold was resolved.
+    eng.read_only.set_global(true);
     write(a.join("f.txt"), "v2b");
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
-    assert_eq!(count(&events, "held g f.txt"), 2, "{:?}", events.lock().unwrap());
-    eng.gates.set_global(false);
+    assert_eq!(count(&events, "blocked g f.txt"), 2, "{:?}", events.lock().unwrap());
+    eng.read_only.set_global(false);
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2b");
 
-    // With `gate: true` in the configuration, the relation starts with its own gate closed.
-    let loaded = load(&format!("relations:\n{}      gate: true\n", pair("g", &a, &b, "source <-> dest [edit]"))).unwrap();
-    assert!(loaded.relations[0].gate_default);
+    // With `read_only: true` in the configuration, the job starts with its own read_only closed.
+    let loaded = load(&format!("jobs:\n{}      read_only: true\n", pair("g", &a, &b, "source <-> dest [edit]"))).unwrap();
+    assert!(loaded.jobs[0].read_only_default);
     let eng2 = build(&tmp, &tmp.path().join("state2.db"), loaded, vec![]);
     eng2.cycle(None).unwrap();
     write(a.join("f.txt"), "v3");
     eng2.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "v2b");
-    // A gated cycle records nothing, so source is set back to match dest before the gate opens. The first ungated cycle then records matching files.
+    // A read_only cycle records nothing, so source is set back to match dest before the read_only opens. The first ungated cycle then records matching files.
     write(a.join("f.txt"), "v2b");
-    eng2.set_relation_gate("g", false);
+    eng2.set_job_read_only("g", false);
     eng2.cycle(None).unwrap();
     write(a.join("f.txt"), "v3");
     eng2.cycle(None).unwrap();
@@ -579,7 +579,7 @@ fn archive_keeps_overwritten_and_deleted_content() {
     assert_eq!(bytes as usize, "old content".len() + "new content".len() + "delete me".len());
 
     // With a tiny cap, the older rows are evicted and only the newest row is kept.
-    eng.blobs = Blobs { dir: dir.clone(), cap: 1 };
+    eng.blobs = Blobs { dir: dir.clone(), max_size: 1 };
     write(a.join("f.txt"), "post-cap");
     eng.cycle(None).unwrap();
     let entries = eng.store.archive_entries("g").unwrap();
@@ -601,7 +601,7 @@ fn overlapping_roots_are_reported_and_skipped_while_the_rest_syncs() {
 
     let flow = "source <-> dest [edit]; source -> dest [create]";
     let (eng, events) = engine_with_events(&tmp, &format!("{}{}{}", pair("g1", &a, &c, flow), pair("g2", &nested, &d, flow), pair("g3", &e, &f, flow)));
-    // The cycle succeeds. The two relations with overlapping roots are reported and skipped while g3 syncs.
+    // The cycle succeeds. The two jobs with overlapping roots are reported and skipped while g3 syncs.
     eng.cycle(None).unwrap();
     assert_eq!(read(c.join("f.txt")), None);
     assert_eq!(read(d.join("g.txt")), None);
@@ -610,12 +610,12 @@ fn overlapping_roots_are_reported_and_skipped_while_the_rest_syncs() {
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(errors.iter().all(|l| l.contains("overlapping roots")), "{errors:?}");
     assert!(errors.iter().any(|l| l.starts_with("error g1 ")) && errors.iter().any(|l| l.starts_with("error g2 ")), "{errors:?}");
-    // The report shows the error on both relations. A second cycle emits no new error events.
+    // The report shows the error on both jobs. A second cycle emits no new error events.
     let report = eng.report();
-    assert!(report.relations[0].error.as_deref().unwrap_or("").contains("overlapping roots"));
-    assert!(report.relations[1].error.as_deref().unwrap_or("").contains("overlapping roots"));
-    assert_eq!(report.relations[0].state(false), RelationState::Error);
-    assert_eq!(report.relations[2].state(false), RelationState::InSync);
+    assert!(report.jobs[0].error.as_deref().unwrap_or("").contains("overlapping roots"));
+    assert!(report.jobs[1].error.as_deref().unwrap_or("").contains("overlapping roots"));
+    assert_eq!(report.jobs[0].state(false), JobState::Error);
+    assert_eq!(report.jobs[2].state(false), JobState::InSync);
     eng.cycle(None).unwrap();
     assert_eq!(count(&events, "error"), 2, "{:?}", events.lock().unwrap());
 }
@@ -627,16 +627,16 @@ fn literal_file_patterns_claim_one_file_not_their_folder() {
     write(conf.join("default.conf"), "server {}");
     write(lib.join("app.js"), "1");
 
-    // nginx-conf.txt goes into Desktop, which also holds the mylibrary root. A single-file site covers only its file, so the roots do not overlap and both relations run.
+    // nginx-conf.txt goes into Desktop, which also holds the mylibrary root. A single-file side covers only its file, so the roots do not overlap and both jobs run.
     let flow = "source <-> dest [edit]; source -> dest [create]";
     let eng = engine(&tmp, &format!(
-        "    nginx:\n      sites: {{ source: \"{}/default.conf\", dest: \"{}/nginx-conf.txt\" }}\n      flow: \"{flow}\"\n{}",
+        "    nginx:\n      sides: {{ source: \"{}/default.conf\", dest: \"{}/nginx-conf.txt\" }}\n      flow: \"{flow}\"\n{}",
         conf.display(), desk.display(), pair("lib", &lib, &lib_copy, flow)
     ));
     eng.cycle(None).unwrap();
     assert_eq!(read(desk.join("nginx-conf.txt")).unwrap(), "server {}");
     assert_eq!(read(lib_copy.join("app.js")).unwrap(), "1");
-    assert!(eng.report().relations.iter().all(|r| r.error.is_none()));
+    assert!(eng.report().jobs.iter().all(|r| r.error.is_none()));
 }
 
 #[test]
@@ -645,14 +645,14 @@ fn reserved_paths_inside_a_root_are_refused() {
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "x");
     let (mut eng, events) = engine_with_events(&tmp, &pair("g", &a, &b, "source <-> dest [edit]; source -> dest [create]"));
-    // A relation log inside a root is rejected, since each write to the log shows up as an edit on the next cycle.
+    // A job log inside a root is rejected, since each write to the log shows up as an edit on the next cycle.
     eng.reserved = vec![a.join("logs/g.log")];
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")), None);
     assert_eq!(count(&events, "error g"), 1, "{:?}", events.lock().unwrap());
-    assert!(events.lock().unwrap()[0].contains("which replica itself writes"));
+    assert!(events.lock().unwrap()[0].contains("which location itself writes"));
     let report = eng.report();
-    assert_eq!(report.relations[0].state(false), RelationState::Error);
+    assert_eq!(report.jobs[0].state(false), JobState::Error);
 }
 
 #[test]
@@ -661,34 +661,34 @@ fn profile_defaults_and_variable_expansion() {
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
     write(a.join("f.txt"), "hello");
 
-    // The relation gets its flow and log from the default profile. The log path expands `${state}` and `${relation}`.
+    // The job gets its flow and log from the default profile. The log path expands `${state}` and `${job}`.
     let state = tmp.path().join("live");
     let yaml = format!(
-        "state: \"{}\"\nprofiles:\n    _:\n      flow: \"source <-> dest [edit]; source -> dest [create]\"\n      log: \"${{state}}/logs/${{relation}}.log\"\nrelations:\n    g:\n      sites: {{ source: \"{}/\", dest: \"{}/\" }}\n",
+        "state: \"{}\"\nprofiles:\n    default:\n      flow: \"source <-> dest [edit]; source -> dest [create]\"\n      log: \"${{state}}/logs/${{job}}.log\"\njobs:\n    g:\n      sides: {{ source: \"{}/\", dest: \"{}/\" }}\n",
         state.display(), a.display(), b.display()
     );
     let loaded = load(&yaml).unwrap();
-    assert_eq!(loaded.relations[0].log.as_deref(), Some(state.join("logs/g.log").as_path()));
-    assert_eq!(config::reserved_paths(&loaded.settings, &loaded.relations), vec![state.clone(), state.join("logs/g.log")]);
+    assert_eq!(loaded.jobs[0].log.as_deref(), Some(state.join("logs/g.log").as_path()));
+    assert_eq!(config::reserved_paths(&loaded.settings, &loaded.jobs), vec![state.clone(), state.join("logs/g.log")]);
 
     let eng = build(&tmp, &loaded.settings.db_path().unwrap(), loaded, vec![]);
     eng.cycle(None).unwrap();
     // The create edge from the profile copies the file to dest.
     assert_eq!(read(b.join("f.txt")).unwrap(), "hello");
 
-    // A field set on the relation overrides the same field in the profile.
-    let yaml2 = "profiles:\n    _:\n      flow: \"source <-> dest [edit]\"\n      where: { path: \"*.md\" }\nrelations:\n    h:\n      sites: { source: /tmp/x/, dest: /tmp/y/ }\n      where: { path: \"*.js\" }\n";
+    // A field set on the job overrides the same field in the profile.
+    let yaml2 = "profiles:\n    default:\n      flow: \"source <-> dest [edit]\"\n      where: { path: \"*.md\" }\njobs:\n    h:\n      sides: { source: /tmp/x/, dest: /tmp/y/ }\n      where: { path: \"*.js\" }\n";
     let loaded = load(yaml2).unwrap();
-    let pattern = &loaded.relations[0].sites[0].locations[0].pattern;
+    let pattern = &loaded.jobs[0].sides[0].patterns[0].pattern;
     assert!(pattern.matches(Path::new("/tmp/x/a.js")).is_some());
     assert!(pattern.matches(Path::new("/tmp/x/a.md")).is_none());
 
     // Patterns with variables load as plain YAML strings.
-    let yaml3 = "relations:\n    t:\n      sites: { source: \"/x/{name}.md\", dest: \"/y/{name}/SKILL.md\" }\n      flow: \"source <-> dest [edit]\"\n";
+    let yaml3 = "jobs:\n    t:\n      sides: { source: \"/x/{name}.md\", dest: \"/y/{name}/SKILL.md\" }\n      flow: \"source <-> dest [edit]\"\n";
     assert!(load(yaml3).is_ok());
 
     // Variables that refer to each other in a loop are rejected.
-    let yaml4 = "relations:\n    g:\n      vars: { a: \"${b}\", b: \"${a}\" }\n      sites: { source: /tmp/x/, dest: /tmp/y/ }\n      flow: \"source <-> dest [edit]\"\n      log: \"${a}\"\n";
+    let yaml4 = "jobs:\n    g:\n      vars: { a: \"${b}\", b: \"${a}\" }\n      sides: { source: /tmp/x/, dest: /tmp/y/ }\n      flow: \"source <-> dest [edit]\"\n      log: \"${a}\"\n";
     let err = match load(yaml4) {
         Err(e) => e.root_cause().to_string(),
         Ok(_) => panic!("circular reference was accepted"),
@@ -712,12 +712,12 @@ fn missing_recorded_root_is_not_a_mass_deletion() {
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     assert_eq!(read(a.join("f.txt")).unwrap(), "precious");
-    // The report marks the relation unavailable, with the reason and no rows. The pending event is emitted once.
+    // The report marks the job unavailable, with the reason and no rows. The pending event is emitted once.
     let report = eng.report();
-    assert!(report.relations[0].unavailable.as_deref().unwrap_or("").contains("folder is missing"));
-    assert!(report.relations[0].rows.is_empty());
-    assert_eq!(report.relations[0].state(false), RelationState::Unavailable);
-    assert_eq!(count(&events, "pending g"), 1, "{:?}", events.lock().unwrap());
+    assert!(report.jobs[0].unavailable.as_deref().unwrap_or("").contains("folder is missing"));
+    assert!(report.jobs[0].rows.is_empty());
+    assert_eq!(report.jobs[0].state(false), JobState::Unavailable);
+    assert_eq!(count(&events, "waiting g"), 1, "{:?}", events.lock().unwrap());
 
     // Once the folder is back, syncing resumes.
     write(b.join("f.txt"), "precious");
@@ -725,7 +725,7 @@ fn missing_recorded_root_is_not_a_mass_deletion() {
     write(a.join("f.txt"), "precious v2");
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("f.txt")).unwrap(), "precious v2");
-    assert!(eng.report().relations[0].unavailable.is_none());
+    assert!(eng.report().jobs[0].unavailable.is_none());
 }
 
 #[test]
@@ -747,10 +747,10 @@ fn markers_bracket_creates_and_deletes() {
     assert_eq!(read(b.join("f.txt.replica.tmp")), None);
 
     // The walk skips a marker left behind by a crash, so the marker does not become a key.
-    write(b.join("g.txt.replica.tmp"), "service: replica\nop: create\n");
+    write(b.join("g.txt.replica.tmp"), "service: location\nop: create\n");
     eng.cycle(None).unwrap();
     assert_eq!(read(a.join("g.txt.replica.tmp")), None);
-    assert!(eng.report().relations[0].rows.iter().all(|r| !r.key.contains("replica.tmp")));
+    assert!(eng.report().jobs[0].rows.iter().all(|r| !r.key.contains("replica.tmp")));
 }
 
 #[test]
@@ -765,14 +765,14 @@ fn narrowed_pattern_drops_recorded_files_it_no_longer_covers() {
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("notes.md")).unwrap(), "md v1");
 
-    // The same relation is narrowed to *.js. notes.md still has records, but it no longer matches.
+    // The same job is narrowed to *.js. notes.md still has records, but it no longer matches.
     let eng2 = engine(&tmp, &format!("{}      where: {{ path: \"*.js\" }}\n", pair("g", &a, &b, flow)));
     write(a.join("notes.md"), "md v2");
     write(a.join("app.js"), "js v2");
     eng2.cycle(None).unwrap();
     assert_eq!(read(b.join("app.js")).unwrap(), "js v2");
     assert_eq!(read(b.join("notes.md")).unwrap(), "md v1");
-    assert!(eng2.report().relations[0].rows.iter().all(|r| r.key != "notes.md"));
+    assert!(eng2.report().jobs[0].rows.iter().all(|r| r.key != "notes.md"));
 }
 
 #[test]
@@ -823,16 +823,16 @@ fn an_edit_made_while_the_peer_is_unreadable_is_delivered_once_the_peer_returns(
     write(b.join("f.txt"), "v1");
     let (eng, events) = engine_with_events(&tmp, &pair("g", &a, &b, "source <-> dest [edit create]"));
     eng.cycle(None).unwrap();
-    let seeded = count(&events, "resolved");
+    let seeded = count(&events, "synced");
 
-    // dest/f.txt is replaced by a directory, so dest is unreadable. The edit at source waits and keeps its old basis.
+    // dest/f.txt is replaced by a directory, so dest is unreadable. The edit at source waits and keeps its old recorded.
     fs::remove_file(b.join("f.txt")).unwrap();
     fs::create_dir_all(b.join("f.txt")).unwrap();
     write(a.join("f.txt"), "v2");
     eng.cycle(None).unwrap();
     eng.cycle(None).unwrap();
     assert!(events.lock().unwrap().iter().any(|l| l.contains("waiting on dest: unreadable")), "{:?}", events.lock().unwrap());
-    assert_eq!(count(&events, "resolved"), seeded, "nothing resolves while the peer is unreadable: {:?}", events.lock().unwrap());
+    assert_eq!(count(&events, "synced"), seeded, "nothing resolves while the peer is unreadable: {:?}", events.lock().unwrap());
 
     // When the directory is replaced by the old file, the waiting edit is copied to it.
     fs::remove_dir(b.join("f.txt")).unwrap();
@@ -862,7 +862,7 @@ fn an_edit_at_the_recovered_peer_conflicts_with_the_edit_made_while_it_was_unrea
     assert_eq!(read(a.join("f.txt")).unwrap(), "v2");
     assert_eq!(read(b.join("f.txt")).unwrap(), "v1-edited");
     let report = eng.report();
-    assert!(report.relations[0].rows[0].note.as_deref().unwrap_or("").contains("conflict"));
+    assert!(report.jobs[0].rows[0].note.as_deref().unwrap_or("").contains("conflict"));
 }
 
 #[test]
@@ -897,11 +897,11 @@ fn records_outside_a_narrowed_pattern_are_forgotten() {
     eng.cycle(None).unwrap();
     assert_eq!(read(b.join("notes.md")).unwrap(), "md v1");
 
-    // Once the relation is narrowed to *.js, notes.md is no longer a key and its records are dropped.
+    // Once the job is narrowed to *.js, notes.md is no longer a key and its records are dropped.
     let eng2 = engine(&tmp, &format!("{}      where: {{ path: \"*.js\" }}\n", pair("g", &a, &b, flow)));
     eng2.cycle(None).unwrap();
     assert!(eng2.store.records_for("g").unwrap().get(&Key::parse("path=notes.md").canonical()).is_none());
-    // While the relation is narrowed, notes.md is deleted on both sides and recreated at source. The old records are gone, so after the relation is widened again, the missing copy at dest does not count as a deletion.
+    // While the job is narrowed, notes.md is deleted on both sides and recreated at source. The old records are gone, so after the job is widened again, the missing copy at dest does not count as a deletion.
     fs::remove_file(a.join("notes.md")).unwrap();
     fs::remove_file(b.join("notes.md")).unwrap();
     write(a.join("notes.md"), "md v2");
@@ -914,9 +914,9 @@ fn records_outside_a_narrowed_pattern_are_forgotten() {
 
 #[test]
 fn a_variable_on_one_side_against_a_literal_file_is_rejected_at_load() {
-    // The `{path}` variable appears only on source, because dest is a single file. The error suggests a fanout entry or a matching variable.
-    let err = load_error("relations:\n    fx:\n      sites: { source: /conf.d/, dest: /Desktop/x.txt }\n      where: { path: \"*.conf\" }\n      flow: \"source <-> dest [edit]; source -> dest [create]\"\n");
-    assert!(err.contains("fanout"), "unexpected error: {err}");
+    // The `{path}` variable appears only on source, because dest is a single file. The error suggests a split entry or a matching variable.
+    let err = load_error("jobs:\n    fx:\n      sides: { source: /conf.d/, dest: /Desktop/x.txt }\n      where: { path: \"*.conf\" }\n      flow: \"source <-> dest [edit]; source -> dest [create]\"\n");
+    assert!(err.contains("split"), "unexpected error: {err}");
     assert!(err.contains("{path}"), "unexpected error: {err}");
 }
 

@@ -16,9 +16,9 @@ pub struct FileText {
     #[serde(default)]
     pub watch: Option<bool>,
     #[serde(default, deserialize_with = "string_or_number")]
-    pub debounce: Option<String>,
+    pub watch_delay: Option<String>,
     #[serde(default)]
-    pub gate: Option<bool>,
+    pub read_only: Option<bool>,
     #[serde(default)]
     pub ignore: Vec<String>,
     #[serde(default)]
@@ -29,12 +29,12 @@ pub struct FileText {
     pub include: Vec<String>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
-    /// Profiles stay as raw YAML until a relation merges them in. Their fields are checked separately beforehand, so a typo in a profile is reported against the profile.
+    /// Profiles stay as raw YAML until a job merges them in. Their fields are checked separately beforehand, so a typo in a profile is reported against the profile.
     #[serde(default)]
     pub profiles: Mapping,
-    /// Relations stay as raw YAML too, because their profiles and variables are merged in before the typed form is built.
+    /// Jobs stay as raw YAML too, because their profiles and variables are merged in before the typed form is built.
     #[serde(default)]
-    pub relations: Mapping,
+    pub jobs: Mapping,
 }
 
 /// Archive settings.
@@ -42,7 +42,7 @@ pub struct FileText {
 #[serde(deny_unknown_fields)]
 pub struct ArchiveText {
     #[serde(default, deserialize_with = "string_or_number")]
-    pub cap: Option<String>,
+    pub max_size: Option<String>,
 }
 
 /// Dashboard settings.
@@ -59,10 +59,10 @@ pub struct DashboardText {
 fn default_recent_events() -> usize { 200 }
 fn default_refresh() -> u64 { 10 }
 
-/// A relation body after its profiles are merged in and its variables are expanded.
+/// A job body after its profiles are merged in and its variables are expanded.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct RelationText {
+pub struct JobText {
     #[serde(default)]
     pub profile: Vec<String>,
     #[serde(default)]
@@ -70,11 +70,11 @@ pub struct RelationText {
     #[serde(default)]
     pub each: BTreeMap<String, Vec<String>>,
     #[serde(default)]
-    pub sites: Mapping,
+    pub sides: Mapping,
     #[serde(default)]
     pub where_: BTreeMap<String, Value>,
     #[serde(default)]
-    pub fanout: Vec<String>,
+    pub split: Vec<String>,
     #[serde(default, deserialize_with = "string_or_null")]
     pub flow: String,
     #[serde(default, deserialize_with = "string_or_null")]
@@ -82,9 +82,9 @@ pub struct RelationText {
     #[serde(default)]
     pub ignore: Vec<String>,
     #[serde(default = "default_true")]
-    pub sync_times: bool,
+    pub copy_times: bool,
     #[serde(default)]
-    pub gate: bool,
+    pub read_only: bool,
     #[serde(default = "default_true")]
     pub watch: bool,
     #[serde(default)]
@@ -97,8 +97,8 @@ pub struct RelationText {
 
 fn default_true() -> bool { true }
 
-/// The fields a relation body may have. Profiles are checked against this list too.
-pub const RELATION_FIELDS: [&str; 16] = ["profile", "vars", "each", "sites", "where", "fanout", "flow", "resolve", "ignore", "sync_times", "gate", "watch", "log", "on", "transform", "profiles"];
+/// The fields a job body may have. Profiles are checked against this list too.
+pub const RELATION_FIELDS: [&str; 16] = ["profile", "vars", "each", "sides", "where", "split", "flow", "resolve", "ignore", "copy_times", "read_only", "watch", "log", "on", "transform", "profiles"];
 
 /// A command, written either as a bare string or as a mapping with `run` and `timeout`.
 #[derive(Clone, Debug)]

@@ -11,42 +11,64 @@ use anyhow::{Context, Result, bail};
 use crate::blobs::Blobs;
 use crate::config::{self, Loaded};
 use crate::decide::describe_plan;
-use crate::engine::{self, Engine, RelationState};
+use crate::engine::{self, Engine, JobState};
 use crate::flow::Kind;
-use crate::medium::Local;
-use crate::site::display_names;
+use crate::disk::Local;
+use crate::side::display_names;
 use crate::store::Store;
 
 pub const USAGE: &str = "usage: replica <command> [options]
 
-  run      --config PATH [--once] [--gate]      run cycles at the configured interval (--once: one cycle, then exit)
-  check    --config PATH                         load the config, expand replicas, report overlaps, exit nonzero on problems
-  explain  --config PATH [RELATION]              print how the config resolves: profiles, variables, patterns, replicas, flow
-  plan     --config PATH [RELATION]              print what the next cycle would do, without writing anything
-  status   (--port N | --config PATH) [--json]   ask the running daemon for its status
-  sync | pause | resume | restart | halt (--port N | --config PATH)
-  gate     open|closed [--relation NAME] (--port N | --config PATH)
-  history  RELATION (--port N | --config PATH) [--json]
-  forget   --config PATH RELATION REPLICA        drop the records of one replica, for a location that was replaced
-  --help, --version";
+Start and stop:
+    start                      start replica in the background, now and at each login
+    stop                       stop replica until you start it again
+    restart                    stop replica and start it again, for example after you edit the config
+    status [--json]            show whether replica is running and what each job is doing
+
+While it runs:
+    sync                       sync every job now
+    pause                      stop syncing until you resume
+    resume                     start syncing again
+    read-only on|off [JOB]     stop or allow changes to files, for every job or for one
+    history JOB [--json]       list the saved earlier versions of a job's files
+
+Config:
+    check                      check the config for mistakes
+    explain [JOB]              show each job as replica reads it from the config
+    plan [JOB]                 show what the next sync would do, without changing anything
+    forget JOB LOCATION        clear what replica remembers about a location you replaced
+    run [--once] [--read-only] run in this terminal instead of in the background
+
+Options:
+    --config PATH              use this config file instead of ~/.config/replica/config.yaml
+    --port N                   reach the running replica on this port instead of the one in the config
+    --help, --version";
+
+/// The config file used when no --config is given.
+pub fn default_config() -> PathBuf {
+    path_arg("~/.config/replica/config.yaml")
+}
 
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Run { config: PathBuf, once: bool, gate: bool },
+    Run { config: PathBuf, once: bool, read_only: bool },
     Check { config: PathBuf },
-    Explain { config: PathBuf, relation: Option<String> },
-    Plan { config: PathBuf, relation: Option<String> },
+    Explain { config: PathBuf, job: Option<String> },
+    Plan { config: PathBuf, job: Option<String> },
+    Start { config: PathBuf },
+    Stop,
+    Restart,
     Status { port: Port, json: bool },
     Control { port: Port, action: &'static str },
-    Gate { port: Port, closed: bool, relation: Option<String> },
-    History { port: Port, relation: String, json: bool },
-    Forget { config: PathBuf, relation: String, replica: String },
+    ReadOnly { port: Port, on: bool, job: Option<String> },
+    History { port: Port, job: String, json: bool },
+    Forget { config: PathBuf, job: String, location: String },
     Help,
     Version,
 }
 
-/// How to find the daemon: by a port number given directly, or by reading the dashboard port out of a config file.
+/// How to reach the running daemon: on a port given directly, or on the dashboard port that a config file sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Port {
     Number(u16),
@@ -60,7 +82,7 @@ impl Port {
             Port::Number(n) => Ok(*n),
             Port::FromConfig(path) => {
                 let loaded = config::load_file(path)?;
-                loaded.settings.dashboard.map(|d| d.port).with_context(|| format!("{} sets no dashboard port; pass --port", path.display()))
+                loaded.settings.dashboard.map(|d| d.port).with_context(|| format!("{} sets no dashboard port, so replica cannot be reached. Add a dashboard section or pass --port", path.display()))
             }
         }
     }
@@ -77,9 +99,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
     let mut config: Option<PathBuf> = None;
     let mut port: Option<u16> = None;
     let mut once = false;
-    let mut gate = false;
+    let mut read_only = false;
     let mut json = false;
-    let mut relation: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -95,25 +116,18 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 port = Some(args.get(i).with_context(|| format!("--port needs a number\n{USAGE}"))?.parse().context("--port must be a number")?);
             }
             _ if arg.starts_with("--port=") => port = Some(arg["--port=".len()..].parse().context("--port must be a number")?),
-            "--relation" => {
-                i += 1;
-                relation = Some(args.get(i).with_context(|| format!("--relation needs a name\n{USAGE}"))?.clone());
-            }
             "--once" => once = true,
-            "--gate" => gate = true,
+            "--read-only" => read_only = true,
             "--json" => json = true,
             _ if arg.starts_with("--") => bail!("unknown option {arg:?}\n{USAGE}"),
             _ => positional.push(arg.to_owned()),
         }
         i += 1;
     }
-    let need_config = |what: &str| config.clone().with_context(|| format!("{what} needs --config PATH\n{USAGE}"));
-    let port_of = || -> Result<Port> {
-        match (port, &config) {
-            (Some(n), _) => Ok(Port::Number(n)),
-            (None, Some(c)) => Ok(Port::FromConfig(c.clone())),
-            (None, None) => bail!("{first} needs --port N or --config PATH\n{USAGE}"),
-        }
+    let config = config.unwrap_or_else(default_config);
+    let port = match port {
+        Some(n) => Port::Number(n),
+        None => Port::FromConfig(config.clone()),
     };
     let extra = |n: usize| -> Result<()> {
         if positional.len() > n {
@@ -124,34 +138,35 @@ pub fn parse(args: &[String]) -> Result<Command> {
     Ok(match first.as_str() {
         "--help" | "-h" | "help" => Command::Help,
         "--version" | "-V" | "version" => Command::Version,
-        "run" => { extra(0)?; Command::Run { config: need_config("run")?, once, gate } }
-        "check" => { extra(0)?; Command::Check { config: need_config("check")? } }
-        "explain" => { extra(1)?; Command::Explain { config: need_config("explain")?, relation: positional.first().cloned() } }
-        "plan" => { extra(1)?; Command::Plan { config: need_config("plan")?, relation: positional.first().cloned() } }
-        "status" => { extra(0)?; Command::Status { port: port_of()?, json } }
-        "sync" => { extra(0)?; Command::Control { port: port_of()?, action: "sync" } }
-        "pause" => { extra(0)?; Command::Control { port: port_of()?, action: "pause" } }
-        "resume" => { extra(0)?; Command::Control { port: port_of()?, action: "resume" } }
-        "restart" => { extra(0)?; Command::Control { port: port_of()?, action: "restart" } }
-        "halt" => { extra(0)?; Command::Control { port: port_of()?, action: "halt" } }
-        "gate" => {
-            extra(1)?;
-            let closed = match positional.first().map(String::as_str) {
-                Some("open") => false,
-                Some("closed") | Some("close") => true,
-                _ => bail!("gate needs open or closed\n{USAGE}"),
+        "run" => { extra(0)?; Command::Run { config, once, read_only } }
+        "check" => { extra(0)?; Command::Check { config } }
+        "explain" => { extra(1)?; Command::Explain { config, job: positional.first().cloned() } }
+        "plan" => { extra(1)?; Command::Plan { config, job: positional.first().cloned() } }
+        "start" => { extra(0)?; Command::Start { config } }
+        "stop" => { extra(0)?; Command::Stop }
+        "restart" => { extra(0)?; Command::Restart }
+        "status" => { extra(0)?; Command::Status { port, json } }
+        "sync" => { extra(0)?; Command::Control { port, action: "sync" } }
+        "pause" => { extra(0)?; Command::Control { port, action: "pause" } }
+        "resume" => { extra(0)?; Command::Control { port, action: "resume" } }
+        "read-only" => {
+            extra(2)?;
+            let on = match positional.first().map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => bail!("read-only needs on or off\n{USAGE}"),
             };
-            Command::Gate { port: port_of()?, closed, relation }
+            Command::ReadOnly { port, on, job: positional.get(1).cloned() }
         }
         "history" => {
             extra(1)?;
-            let relation = positional.first().cloned().with_context(|| format!("history needs a relation name\n{USAGE}"))?;
-            Command::History { port: port_of()?, relation, json }
+            let job = positional.first().cloned().with_context(|| format!("history needs a job name\n{USAGE}"))?;
+            Command::History { port, job, json }
         }
         "forget" => {
             extra(2)?;
-            let [relation, replica] = positional.as_slice() else { bail!("forget needs RELATION and REPLICA\n{USAGE}") };
-            Command::Forget { config: need_config("forget")?, relation: relation.clone(), replica: replica.clone() }
+            let [job, location] = positional.as_slice() else { bail!("forget needs a job name and a location name\n{USAGE}") };
+            Command::Forget { config, job: job.clone(), location: location.clone() }
         }
         other => bail!("unknown command {other:?}\n{USAGE}"),
     })
@@ -160,9 +175,9 @@ pub fn parse(args: &[String]) -> Result<Command> {
 /// Load the configuration and run the static checks, as startup does. A problem with a reserved path is fatal. Any other problems come back as messages for the caller to print.
 pub fn load_checked(path: &Path) -> Result<(Loaded, Vec<String>)> {
     let loaded = config::load_file(path)?;
-    engine::ensure_relations(&loaded.relations)?;
-    let reserved = config::reserved_paths(&loaded.settings, &loaded.relations);
-    let (fatal, problems): (Vec<_>, Vec<_>) = engine::check(&loaded.relations, &reserved, &Local).into_iter().partition(|p| p.reserved);
+    engine::ensure_jobs(&loaded.jobs)?;
+    let reserved = config::reserved_paths(&loaded.settings, &loaded.jobs);
+    let (fatal, problems): (Vec<_>, Vec<_>) = engine::check(&loaded.jobs, &reserved, &Local).into_iter().partition(|p| p.reserved);
     if !fatal.is_empty() {
         bail!("{}", fatal.into_iter().map(|p| p.message).collect::<Vec<_>>().join("\n"));
     }
@@ -176,41 +191,41 @@ pub fn check(path: &Path) -> Result<i32> {
         eprintln!("{p}");
     }
     if problems.is_empty() {
-        println!("ok: {} from {}", crate::dashboard::plural(loaded.relations.len(), "relation"), path.display());
+        println!("ok: {} from {}", crate::dashboard::plural(loaded.jobs.len(), "job"), path.display());
         return Ok(0);
     }
     Ok(1)
 }
 
-/// Pick the relations for a subcommand: all of them, or the single named one.
-fn select<'a>(loaded: &'a Loaded, relation: Option<&str>) -> Result<Vec<&'a engine::Relation>> {
-    match relation {
-        None => Ok(loaded.relations.iter().collect()),
+/// Pick the jobs for a subcommand: all of them, or the single named one.
+fn select<'a>(loaded: &'a Loaded, job: Option<&str>) -> Result<Vec<&'a engine::Job>> {
+    match job {
+        None => Ok(loaded.jobs.iter().collect()),
         Some(name) => {
-            let found: Vec<&engine::Relation> = loaded.relations.iter().filter(|r| r.name == name).collect();
+            let found: Vec<&engine::Job> = loaded.jobs.iter().filter(|r| r.name == name).collect();
             if found.is_empty() {
-                bail!("no relation named {name:?} (configured: {})", loaded.relations.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "));
+                bail!("no job named {name:?} (configured: {})", loaded.jobs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "));
             }
             Ok(found)
         }
     }
 }
 
-/// The explain subcommand. Returns the text describing how each relation resolved, with its profiles, variables, patterns, replicas, and flow.
-pub fn explain(path: &Path, relation: Option<&str>) -> Result<String> {
+/// The explain subcommand. Returns the text describing how each job resolved, with its profiles, variables, patterns, locations, and flow.
+pub fn explain(path: &Path, job: Option<&str>) -> Result<String> {
     let loaded = config::load_file(path)?;
     let mut out = String::new();
     let s = &loaded.settings;
     out.push_str(&format!("config: {}\n", path.display()));
     out.push_str(&format!("state: {}\n", s.state.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(none; run needs one)".into())));
-    out.push_str(&format!("interval: {:?}, watch: {}, debounce: {:?}, gate at start: {}\n", s.interval, s.watch, s.debounce, s.gate));
+    out.push_str(&format!("interval: {:?}, watch: {}, watch_delay: {:?}, read_only at start: {}\n", s.interval, s.watch, s.watch_delay, s.read_only));
     if !s.ignore.is_empty() {
         out.push_str(&format!("ignore: {}\n", s.ignore.join(", ")));
     }
-    for rel in select(&loaded, relation)? {
+    for job in select(&loaded, job)? {
         out.push('\n');
-        out.push_str(&format!("relation {}\n", rel.name));
-        if let Some(prov) = loaded.provenance.get(&rel.name) {
+        out.push_str(&format!("job {}\n", job.name));
+        if let Some(prov) = loaded.origin.get(&job.name) {
             if !prov.profiles.is_empty() {
                 out.push_str(&format!("    profiles: {}\n", prov.profiles.join(", ")));
             }
@@ -218,15 +233,15 @@ pub fn explain(path: &Path, relation: Option<&str>) -> Result<String> {
                 out.push_str(&format!("    ${{{k}}} = {v}\n"));
             }
         }
-        let identity: Vec<&str> = rel.identity.iter().map(String::as_str).collect();
+        let identity: Vec<&str> = job.identity.iter().map(String::as_str).collect();
         out.push_str(&format!("    key: {}\n", if identity.is_empty() { "(one file)".to_string() } else { format!("{{{}}}", identity.join("}, {")) }));
-        if !rel.fanout.is_empty() {
-            out.push_str(&format!("    fan-out: {}\n", rel.fanout.iter().cloned().collect::<Vec<_>>().join(", ")));
+        if !job.split.is_empty() {
+            out.push_str(&format!("    split: {}\n", job.split.iter().cloned().collect::<Vec<_>>().join(", ")));
         }
-        for site in &rel.sites {
-            for loc in &site.locations {
+        for side in &job.sides {
+            for loc in &side.patterns {
                 let depth = loc.pattern.depth().map(|d| d.to_string()).unwrap_or_else(|| "unbounded".into());
-                out.push_str(&format!("    site {}: {}  (root {}, depth {depth})\n", site.name, loc.pattern, loc.pattern.root().display()));
+                out.push_str(&format!("    side {}: {}  (root {}, depth {depth})\n", side.name, loc.pattern, loc.pattern.root().display()));
                 for v in loc.pattern.vars() {
                     for c in &v.constraints {
                         out.push_str(&format!("        {{{}}} must match {}\n", v.name, c.text()));
@@ -234,42 +249,42 @@ pub fn explain(path: &Path, relation: Option<&str>) -> Result<String> {
                 }
             }
         }
-        match engine::expand(rel, &Local) {
-            Ok(replicas) => {
-                let names = display_names(&replicas);
-                for (r, name) in replicas.iter().zip(&names) {
+        match engine::expand(job, &Local) {
+            Ok(locations) => {
+                let names = display_names(&locations);
+                for (r, name) in locations.iter().zip(&names) {
                     let exists = if Local::default().is_dir_path(r.root()) { "" } else { "  (folder missing)" };
-                    out.push_str(&format!("    replica {} [{}]: {}{exists}\n", name, r.id(), r.pattern));
+                    out.push_str(&format!("    location {} [{}]: {}{exists}\n", name, r.id(), r.pattern));
                 }
             }
-            Err(e) => out.push_str(&format!("    replicas: cannot expand: {e:#}\n")),
+            Err(e) => out.push_str(&format!("    locations: cannot expand: {e:#}\n")),
         }
         for kind in Kind::ALL {
-            let closure = rel.policy.flow.closure(kind);
+            let closure = job.policy.flow.closure(kind);
             if closure.is_empty() {
                 continue;
             }
             let parts: Vec<String> = closure.iter().filter(|(_, to)| !to.is_empty()).map(|(from, to)| format!("{from} -> {}", to.iter().cloned().collect::<Vec<_>>().join(", "))).collect();
             out.push_str(&format!("    {} travels: {}\n", kind.word(), parts.join("; ")));
         }
-        if rel.policy.resolve.is_empty() {
+        if job.policy.resolve.is_empty() {
             out.push_str("    resolve: (none; conflicts wait)\n");
         } else {
-            out.push_str(&format!("    resolve: {}\n", rel.policy.resolve.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; ")));
+            out.push_str(&format!("    resolve: {}\n", job.policy.resolve.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; ")));
         }
-        if !rel.ignore_text.is_empty() {
-            out.push_str(&format!("    ignore: {}\n", rel.ignore_text.join(", ")));
+        if !job.ignore_text.is_empty() {
+            out.push_str(&format!("    ignore: {}\n", job.ignore_text.join(", ")));
         }
-        for ((a, b), shell) in &rel.transforms {
+        for ((a, b), shell) in &job.transforms {
             out.push_str(&format!("    transform {a} -> {b}: {}\n", shell.text));
         }
-        for (trigger, shell) in &rel.actions.on {
+        for (trigger, shell) in &job.actions.on {
             out.push_str(&format!("    on {}: {}\n", trigger.word(), shell.text));
         }
-        if let Some(log) = &rel.log {
+        if let Some(log) = &job.log {
             out.push_str(&format!("    log: {}\n", log.display()));
         }
-        out.push_str(&format!("    sync_times: {}, watch: {}, gate at start: {}\n", rel.sync_times, rel.watch, rel.gate_default));
+        out.push_str(&format!("    copy_times: {}, watch: {}, read_only at start: {}\n", job.copy_times, job.watch, job.read_only_default));
     }
     Ok(out)
 }
@@ -278,67 +293,67 @@ pub fn explain(path: &Path, relation: Option<&str>) -> Result<String> {
 fn open_engine(loaded: Loaded) -> Result<Engine> {
     let state = loaded.settings.state.clone().context("the config needs a top-level state directory")?;
     let store = Store::open(&state.join("state.db"))?;
-    let blobs = Blobs { dir: state.join("blobs"), cap: loaded.settings.archive_cap };
-    let mut eng = Engine::new(store, blobs, Box::new(Local), loaded.relations, Vec::new(), state.clone());
-    eng.reserved = config::reserved_paths(&loaded.settings, &eng.relations);
+    let blobs = Blobs { dir: state.join("blobs"), max_size: loaded.settings.archive_max_size };
+    let mut eng = Engine::new(store, blobs, Box::new(Local), loaded.jobs, Vec::new(), state.clone());
+    eng.reserved = config::reserved_paths(&loaded.settings, &eng.jobs);
     Ok(eng)
 }
 
-/// The plan subcommand. Returns the text listing the pending operations of each relation, taken from the engine's report. Nothing is applied.
-pub fn plan(path: &Path, relation: Option<&str>) -> Result<String> {
+/// The plan subcommand. Returns the text listing the pending operations of each job, taken from the engine's report. Nothing is applied.
+pub fn plan(path: &Path, job: Option<&str>) -> Result<String> {
     let loaded = config::load_file(path)?;
-    let only: Option<BTreeSet<String>> = relation.map(|r| BTreeSet::from([r.to_owned()]));
-    if let Some(name) = relation {
+    let only: Option<BTreeSet<String>> = job.map(|r| BTreeSet::from([r.to_owned()]));
+    if let Some(name) = job {
         select(&loaded, Some(name))?;
     }
     let eng = open_engine(loaded)?;
     let report = eng.report();
     let mut out = String::new();
-    for rel in report.relations.iter().filter(|r| only.as_ref().is_none_or(|o| o.contains(&r.name))) {
-        let state = rel.state(report.globally_gated);
-        out.push_str(&format!("{}: {}\n", rel.name, state.word()));
-        if let Some(e) = &rel.error {
+    for job in report.jobs.iter().filter(|r| only.as_ref().is_none_or(|o| o.contains(&r.name))) {
+        let state = job.state(report.all_read_only);
+        out.push_str(&format!("{}: {}\n", job.name, state.word()));
+        if let Some(e) = &job.error {
             out.push_str(&format!("    error: {e}\n"));
         }
-        if let Some(u) = &rel.unavailable {
+        if let Some(u) = &job.unavailable {
             out.push_str(&format!("    {u}\n"));
         }
-        for w in &rel.warnings {
+        for w in &job.warnings {
             out.push_str(&format!("    warning: {w}\n"));
         }
-        let gated = report.globally_gated || rel.gated;
-        for row in rel.rows.iter().filter(|r| r.needs_attention()) {
+        let read_only = report.all_read_only || job.read_only;
+        for row in job.rows.iter().filter(|r| r.needs_attention()) {
             if !row.plan.is_empty() {
-                let names: std::collections::BTreeMap<&str, &str> = rel.replicas.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
-                out.push_str(&format!("    {}: {} {}\n", row.key, if gated { "held:" } else { "next:" }, describe_plan(&names, &row.plan)));
+                let names: std::collections::BTreeMap<&str, &str> = job.locations.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
+                out.push_str(&format!("    {}: {} {}\n", row.key, if read_only { "blocked:" } else { "next:" }, describe_plan(&names, &row.plan)));
             }
             if let Some(note) = &row.note {
                 out.push_str(&format!("    {}: waiting: {note}\n", row.key));
             }
         }
-        if matches!(state, RelationState::InSync) {
-            out.push_str(&format!("    {} in sync\n", crate::dashboard::plural(rel.rows.len(), "file")));
+        if matches!(state, JobState::InSync) {
+            out.push_str(&format!("    {} in sync\n", crate::dashboard::plural(job.rows.len(), "file")));
         }
     }
     Ok(out)
 }
 
-/// The forget subcommand: drop the stored records of a single replica.
-pub fn forget(path: &Path, relation: &str, replica: &str) -> Result<String> {
+/// The forget subcommand: drop the stored records of a single location.
+pub fn forget(path: &Path, job: &str, location: &str) -> Result<String> {
     let loaded = config::load_file(path)?;
-    select(&loaded, Some(relation))?;
+    select(&loaded, Some(job))?;
     let eng = open_engine(loaded)?;
-    let known = eng.store.replicas_with_records(relation)?;
-    if !known.contains(replica) {
-        bail!("relation {relation:?} has no records for replica {replica:?} (replicas with records: {})", known.into_iter().collect::<Vec<_>>().join(", "));
+    let known = eng.store.locations_with_records(job)?;
+    if !known.contains(location) {
+        bail!("job {job:?} has no records for location {location:?} (locations with records: {})", known.into_iter().collect::<Vec<_>>().join(", "));
     }
-    let n = eng.store.forget_replica(relation, replica)?;
-    Ok(format!("forgot {} of {relation}/{replica}", crate::dashboard::plural(n, "record")))
+    let n = eng.store.forget_location(job, location)?;
+    Ok(format!("forgot {} of {job}/{location}", crate::dashboard::plural(n, "record")))
 }
 
 /// Send a request to the daemon and return the status code with the body.
 fn request(port: u16, method: &str, path: &str) -> Result<(u16, String)> {
-    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).with_context(|| format!("no replica answering on port {port}"))?;
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).with_context(|| format!("replica is not running, since nothing answers on port {port}. Run `replica start` to start it"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n")?;
     let mut text = String::new();
@@ -377,9 +392,10 @@ pub fn status(port: &Port, json: bool) -> Result<String> {
             rest[..end].trim_matches('"').to_owned()
         }).unwrap_or_default()
     };
-    let mut out = format!("replica {} pid {}: {}, gate {}, {} awaiting sync, {} held\n", field("version"), field("pid"), field("state"), field("gate"), field("awaiting_sync"), field("held"));
-    out.push_str(&format!("cycles {}, operations {}, errors {}\n", field("cycles"), field("ops_applied"), field("errors")));
-    if let Some(start) = body.find("\"relations\":[") {
+    let mode = if field("read_only") == "true" { "read-only" } else { "writing files" };
+    let mut out = format!("replica {} is {} (pid {}), {mode}. {} waiting, {} blocked.\n", field("version"), field("state"), field("pid"), field("waiting"), field("blocked"));
+    out.push_str(&format!("{} syncs, {} file operations, {} errors since it started.\n", field("cycles"), field("ops_applied"), field("errors")));
+    if let Some(start) = body.find("\"jobs\":[") {
         for item in body[start..].split("{\"name\":").skip(1) {
             let name = item.split('"').nth(1).unwrap_or("?");
             let state = item.split("\"state\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
@@ -389,10 +405,10 @@ pub fn status(port: &Port, json: bool) -> Result<String> {
     Ok(out)
 }
 
-/// Fetch the archived revisions of a relation, raw with --json or as a line per revision.
-pub fn history(port: &Port, relation: &str, json: bool) -> Result<String> {
+/// Fetch the archived revisions of a job, raw with --json or as a line per revision.
+pub fn history(port: &Port, job: &str, json: bool) -> Result<String> {
     let port = port.resolve()?;
-    let path = format!("/history?rel={}&json=1", crate::dashboard::http::url_encode(relation));
+    let path = format!("/history?job={}&json=1", crate::dashboard::http::url_encode(job));
     let (status, body) = request(port, "GET", &path)?;
     if status != 200 {
         bail!("status {status}: {body}");
@@ -403,11 +419,11 @@ pub fn history(port: &Port, relation: &str, json: bool) -> Result<String> {
     let mut out = String::new();
     for item in body.split("{\"at\":").skip(1) {
         let key = item.split("\"key\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
-        let replica = item.split("\"replica\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
+        let location = item.split("\"location\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
         let reason = item.split("\"reason\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
         let hash = item.split("\"hash\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?");
         let available = item.contains("\"available\":true");
-        out.push_str(&format!("{key} at {replica}: {reason}, {}{}\n", &hash[..hash.len().min(8)], if available { "" } else { " (evicted)" }));
+        out.push_str(&format!("{key} at {location}: {reason}, {}{}\n", &hash[..hash.len().min(8)], if available { "" } else { " (evicted)" }));
     }
     if out.is_empty() {
         out.push_str("nothing archived\n");
@@ -415,14 +431,14 @@ pub fn history(port: &Port, relation: &str, json: bool) -> Result<String> {
     Ok(out)
 }
 
-/// A directory check on the local medium, for the explain output.
+/// A directory check on the local disk, for the explain output.
 trait DirCheck {
     fn is_dir_path(&self, p: &Path) -> bool;
 }
 
 impl DirCheck for Local {
     fn is_dir_path(&self, p: &Path) -> bool {
-        crate::medium::Medium::is_dir(self, p)
+        crate::disk::Disk::is_dir(self, p)
     }
 }
 
@@ -437,21 +453,26 @@ mod tests {
 
     #[test]
     fn commands_parse_with_their_options() {
-        assert_eq!(parse(&args(&["run", "--config", "/c.yaml", "--once", "--gate"])).unwrap(), Command::Run { config: "/c.yaml".into(), once: true, gate: true });
+        let default = default_config();
+        assert_eq!(parse(&args(&["run", "--config", "/c.yaml", "--once", "--read-only"])).unwrap(), Command::Run { config: "/c.yaml".into(), once: true, read_only: true });
+        assert_eq!(parse(&args(&["run"])).unwrap(), Command::Run { config: default.clone(), once: false, read_only: false });
         assert_eq!(parse(&args(&["check", "--config=/c.yaml"])).unwrap(), Command::Check { config: "/c.yaml".into() });
-        assert_eq!(parse(&args(&["explain", "--config", "/c.yaml", "lib"])).unwrap(), Command::Explain { config: "/c.yaml".into(), relation: Some("lib".into()) });
+        assert_eq!(parse(&args(&["explain", "--config", "/c.yaml", "lib"])).unwrap(), Command::Explain { config: "/c.yaml".into(), job: Some("lib".into()) });
+        assert_eq!(parse(&args(&["start"])).unwrap(), Command::Start { config: default.clone() });
+        assert_eq!(parse(&args(&["stop"])).unwrap(), Command::Stop);
+        assert_eq!(parse(&args(&["restart"])).unwrap(), Command::Restart);
+        assert_eq!(parse(&args(&["status"])).unwrap(), Command::Status { port: Port::FromConfig(default.clone()), json: false });
         assert_eq!(parse(&args(&["status", "--port", "18516", "--json"])).unwrap(), Command::Status { port: Port::Number(18516), json: true });
-        assert_eq!(parse(&args(&["gate", "closed", "--relation", "lib", "--config", "/c.yaml"])).unwrap(), Command::Gate { port: Port::FromConfig("/c.yaml".into()), closed: true, relation: Some("lib".into()) });
-        assert_eq!(parse(&args(&["history", "lib", "--port=1"])).unwrap(), Command::History { port: Port::Number(1), relation: "lib".into(), json: false });
-        assert_eq!(parse(&args(&["forget", "--config", "/c.yaml", "lib", "dest"])).unwrap(), Command::Forget { config: "/c.yaml".into(), relation: "lib".into(), replica: "dest".into() });
-        assert_eq!(parse(&args(&["halt", "--port", "2"])).unwrap(), Command::Control { port: Port::Number(2), action: "halt" });
+        assert_eq!(parse(&args(&["read-only", "on", "lib", "--config", "/c.yaml"])).unwrap(), Command::ReadOnly { port: Port::FromConfig("/c.yaml".into()), on: true, job: Some("lib".into()) });
+        assert_eq!(parse(&args(&["read-only", "off"])).unwrap(), Command::ReadOnly { port: Port::FromConfig(default.clone()), on: false, job: None });
+        assert_eq!(parse(&args(&["history", "lib", "--port=1"])).unwrap(), Command::History { port: Port::Number(1), job: "lib".into(), json: false });
+        assert_eq!(parse(&args(&["forget", "lib", "dest"])).unwrap(), Command::Forget { config: default, job: "lib".into(), location: "dest".into() });
+        assert_eq!(parse(&args(&["pause", "--port", "2"])).unwrap(), Command::Control { port: Port::Number(2), action: "pause" });
         assert_eq!(parse(&args(&["--help"])).unwrap(), Command::Help);
         assert_eq!(parse(&args(&["version"])).unwrap(), Command::Version);
-        assert!(parse(&args(&["run"])).unwrap_err().to_string().contains("needs --config"));
-        assert!(parse(&args(&["status"])).unwrap_err().to_string().contains("--port"));
-        assert!(parse(&args(&["gate", "sideways", "--port", "1"])).unwrap_err().to_string().contains("open or closed"));
+        assert!(parse(&args(&["read-only", "sideways"])).unwrap_err().to_string().contains("on or off"));
         assert!(parse(&args(&["bogus"])).unwrap_err().to_string().contains("unknown command"));
         assert!(parse(&args(&[])).unwrap_err().to_string().contains("usage:"));
-        assert!(parse(&args(&["check", "--config", "/c", "extra"])).unwrap_err().to_string().contains("unexpected argument"));
+        assert!(parse(&args(&["check", "extra"])).unwrap_err().to_string().contains("unexpected argument"));
     }
 }

@@ -1,6 +1,6 @@
-//! The flow and resolver of a relation. Flow statements are arrows between sites, each labeled with the kinds of change it carries. Resolver statements settle disagreements between sites.
+//! The flow and resolver of a job. Flow statements are arrows between sides, each labeled with the kinds of change it carries. Resolver statements settle disagreements between sides.
 //!
-//! Flow statements are separated by semicolons. Each one joins a site, or a set of sites in braces, to another by an arrow, and lists the kinds it carries in brackets:
+//! Flow statements are separated by semicolons. Each one joins a side, or a set of sides in braces, to another by an arrow, and lists the kinds it carries in brackets:
 //!
 //! ```text
 //! source <-> dest [edit create]
@@ -11,7 +11,7 @@
 //!
 //! An arrow without brackets carries `edit` and `create`, and `[all]` carries all three kinds. Arrows of the same kind chain together, so if a carries edits to b and b carries edits to c, then a carries edits to c.
 //!
-//! Resolver statements pick a winner when two sites disagree:
+//! Resolver statements pick a winner when two sides disagree:
 //!
 //! ```text
 //! a > b
@@ -20,7 +20,7 @@
 //! ```
 //!
 //! `a > b` prefers content from a over content from b, and `a < b` prefers b. `a mtime b` prefers the newer file, `a size b` the larger one, and `a name b` the one whose name sorts first.
-//! A bare property such as `size` applies to any pair of sites. Rules are tried in order, and if a property compares equal, the next rule is tried.
+//! A bare property such as `size` applies to any pair of sides. Rules are tried in order, and if a property compares equal, the next rule is tried.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,11 +30,11 @@ use anyhow::{Result, bail};
 /// A kind of change an edge can carry: an edit, a creation, or a deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
-    /// New content for a replica that has the file.
+    /// New content for a location that has the file.
     Edit,
-    /// Content for a replica that lacks the file, including a restore after the file was deleted there.
+    /// Content for a location that lacks the file, including a restore after the file was deleted there.
     Create,
-    /// Deletion of the file at a replica that has it.
+    /// Deletion of the file at a location that has it.
     Delete,
 }
 
@@ -61,7 +61,7 @@ impl Kind {
     }
 }
 
-/// An edge from one site to another, with the kinds it carries.
+/// An edge from one side to another, with the kinds it carries.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Edge {
     pub from: String,
@@ -73,7 +73,7 @@ pub struct Edge {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flow {
     edges: Vec<Edge>,
-    /// For each kind, a map from each site to the sites downstream of it along edges of that kind.
+    /// For each kind, a map from each side to the sides downstream of it along edges of that kind.
     reach: BTreeMap<Kind, BTreeMap<String, BTreeSet<String>>>,
 }
 
@@ -111,7 +111,7 @@ impl Flow {
         Ok(flow)
     }
 
-    /// Fill `reach` by following the edges of each kind outward from each site with an outgoing edge of that kind.
+    /// Fill `reach` by following the edges of each kind outward from each side with an outgoing edge of that kind.
     fn close(&mut self) {
         for kind in Kind::ALL {
             let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -132,7 +132,7 @@ impl Flow {
         }
     }
 
-    /// True if the flow carries `kind` from one site to another, directly or through other sites.
+    /// True if the flow carries `kind` from one side to another, directly or through other sides.
     pub fn carries(&self, kind: Kind, from: &str, to: &str) -> bool {
         self.reach.get(&kind).and_then(|m| m.get(from)).is_some_and(|set| set.contains(to))
     }
@@ -142,29 +142,29 @@ impl Flow {
         self.edges.is_empty()
     }
 
-    /// The edges, with repeated pairs of sites merged into a single edge.
+    /// The edges, with repeated pairs of sides merged into a single edge.
     pub fn edges(&self) -> &[Edge] {
         &self.edges
     }
 
-    /// The sites mentioned by any edge.
-    pub fn sites(&self) -> BTreeSet<&str> {
+    /// The sides mentioned by any edge.
+    pub fn sides(&self) -> BTreeSet<&str> {
         self.edges.iter().flat_map(|e| [e.from.as_str(), e.to.as_str()]).collect()
     }
 
-    /// The closure for `kind`, mapping each site to the sites downstream of it. The explain command prints this.
+    /// The closure for `kind`, mapping each side to the sides downstream of it. The explain command prints this.
     pub fn closure(&self, kind: Kind) -> &BTreeMap<String, BTreeSet<String>> {
         self.reach.get(&kind).expect("closure is computed for each kind")
     }
 
-    /// True if some edge carries `kind` into `site`.
-    pub fn has_incoming(&self, kind: Kind, site: &str) -> bool {
-        self.edges.iter().any(|e| e.to == site && e.kinds.contains(&kind))
+    /// True if some edge carries `kind` into `side`.
+    pub fn has_incoming(&self, kind: Kind, side: &str) -> bool {
+        self.edges.iter().any(|e| e.to == side && e.kinds.contains(&kind))
     }
 
-    /// True if some edge carries `kind` out of `site`.
-    pub fn has_outgoing(&self, kind: Kind, site: &str) -> bool {
-        self.edges.iter().any(|e| e.from == site && e.kinds.contains(&kind))
+    /// True if some edge carries `kind` out of `side`.
+    pub fn has_outgoing(&self, kind: Kind, side: &str) -> bool {
+        self.edges.iter().any(|e| e.from == side && e.kinds.contains(&kind))
     }
 }
 
@@ -179,7 +179,7 @@ impl fmt::Display for Flow {
     }
 }
 
-/// Add an edge to the list, or add its kinds to the edge already there between the same two sites.
+/// Add an edge to the list, or add its kinds to the edge already there between the same two sides.
 fn add_edge(edges: &mut Vec<Edge>, from: &str, to: &str, kinds: &BTreeSet<Kind>) {
     match edges.iter_mut().find(|e| e.from == from && e.to == to) {
         Some(e) => e.kinds.extend(kinds.iter().copied()),
@@ -219,9 +219,9 @@ fn parse_kinds(toks: &[Tok], pos: &mut usize) -> std::result::Result<BTreeSet<Ki
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Property {
     /// Newer wins.
-    Mtime,
+    Newer,
     /// Larger wins.
-    Size,
+    Larger,
     /// Alphabetically earlier file name wins.
     Name,
 }
@@ -229,8 +229,8 @@ pub enum Property {
 impl Property {
     fn parse(word: &str) -> Option<Property> {
         match word {
-            "mtime" | "newer" => Some(Property::Mtime),
-            "size" | "larger" => Some(Property::Size),
+            "newer" => Some(Property::Newer),
+            "larger" => Some(Property::Larger),
             "name" => Some(Property::Name),
             _ => None,
         }
@@ -238,8 +238,8 @@ impl Property {
 
     pub fn word(self) -> &'static str {
         match self {
-            Property::Mtime => "mtime",
-            Property::Size => "size",
+            Property::Newer => "newer",
+            Property::Larger => "larger",
             Property::Name => "name",
         }
     }
@@ -250,7 +250,7 @@ impl Property {
 pub enum Rule {
     /// Content from `winner` beats content from `loser`.
     Beats { winner: String, loser: String },
-    /// Compare a property between two sites, or between any two sites if `pair` is None.
+    /// Compare a property between two sides, or between any two sides if `pair` is None.
     Compare { pair: Option<(String, String)>, by: Property },
 }
 
@@ -264,7 +264,7 @@ impl fmt::Display for Rule {
     }
 }
 
-/// Parse resolver statements. A statement with sets of sites in braces gives a rule for each pair.
+/// Parse resolver statements. A statement with sets of sides in braces gives a rule for each pair.
 pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
     let mut rules = Vec::new();
     for stmt in statements(text) {
@@ -272,7 +272,7 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
         if let [Tok::Word(w)] = toks.as_slice() {
             match Property::parse(w) {
                 Some(by) => rules.push(Rule::Compare { pair: None, by }),
-                None => bail!("expected a property (mtime, size, name) or a comparison in {stmt:?}"),
+                None => bail!("expected a property (newer, larger, or name) or a comparison in {stmt:?}"),
             }
             continue;
         }
@@ -283,9 +283,9 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
             Some(Tok::Lt) => RuleOp::Beats(false),
             Some(Tok::Word(w)) => match Property::parse(w) {
                 Some(by) => RuleOp::Compare(by),
-                None => bail!("unknown property {w:?} in {stmt:?} (use mtime, size or name)"),
+                None => bail!("unknown property {w:?} in {stmt:?} (use newer, larger, or name)"),
             },
-            _ => bail!("expected >, < or a property (mtime, size, name) between sites in {stmt:?}"),
+            _ => bail!("expected >, < or a property (newer, larger, or name) between sides in {stmt:?}"),
         };
         pos += 1;
         let rhs = parse_set(&toks, &mut pos).map_err(|e| anyhow::anyhow!("{e} in {stmt:?}"))?;
@@ -297,7 +297,7 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
                 rules.push(match op {
                     RuleOp::Beats(left_wins) => {
                         if l == r {
-                            bail!("site {l:?} is ordered against itself in {stmt:?}: use a property rule for replicas of one site");
+                            bail!("side {l:?} is ordered against itself in {stmt:?}: use a property rule for locations of one side");
                         }
                         let (winner, loser) = if left_wins { (l, r) } else { (r, l) };
                         Rule::Beats { winner: winner.clone(), loser: loser.clone() }
@@ -317,8 +317,8 @@ enum RuleOp {
     Compare(Property),
 }
 
-/// The sites mentioned by resolver rules.
-pub fn rule_sites(rules: &[Rule]) -> BTreeSet<&str> {
+/// The sides mentioned by resolver rules.
+pub fn rule_sides(rules: &[Rule]) -> BTreeSet<&str> {
     rules.iter().flat_map(|r| match r {
         Rule::Beats { winner, loser } => vec![winner.as_str(), loser.as_str()],
         Rule::Compare { pair: Some((a, b)), .. } => vec![a.as_str(), b.as_str()],
@@ -326,7 +326,7 @@ pub fn rule_sites(rules: &[Rule]) -> BTreeSet<&str> {
     }).collect()
 }
 
-/// The flow and resolver of a relation together.
+/// The flow and resolver of a job together.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     pub flow: Flow,
@@ -339,7 +339,7 @@ impl Policy {
         Ok(Policy { flow: Flow::parse(flow)?, resolve: parse_rules(resolve)? })
     }
 
-    /// The policy as stable text. The relation fingerprint is a hash of this text, so a policy change makes the engine decide each key again.
+    /// The policy as stable text. The job fingerprint is a hash of this text, so a policy change makes the engine decide each key again.
     pub fn fingerprint_text(&self) -> String {
         let rules: Vec<String> = self.resolve.iter().map(|r| r.to_string()).collect();
         format!("{} ; resolve: {}", self.flow, rules.join("; "))
@@ -416,7 +416,7 @@ fn arrow_len(s: &str) -> Option<usize> {
     }
 }
 
-/// Parse a site name or a braced, comma-separated set of names.
+/// Parse a side name or a braced, comma-separated set of names.
 fn parse_set(toks: &[Tok], pos: &mut usize) -> std::result::Result<Vec<String>, String> {
     match toks.get(*pos) {
         Some(Tok::Word(w)) => {
@@ -429,7 +429,7 @@ fn parse_set(toks: &[Tok], pos: &mut usize) -> std::result::Result<Vec<String>, 
             loop {
                 match toks.get(*pos) {
                     Some(Tok::Word(w)) => out.push(w.clone()),
-                    _ => return Err("expected a site inside braces".into()),
+                    _ => return Err("expected a side inside braces".into()),
                 }
                 *pos += 1;
                 match toks.get(*pos) {
@@ -442,7 +442,7 @@ fn parse_set(toks: &[Tok], pos: &mut usize) -> std::result::Result<Vec<String>, 
                 }
             }
         }
-        _ => Err("expected a site or {sites}".into()),
+        _ => Err("expected a side or {sides}".into()),
     }
 }
 
@@ -465,17 +465,17 @@ mod tests {
         let rev = Flow::parse("x <- {y, z} [create, delete]").unwrap();
         assert!(rev.carries(Kind::Create, "y", "x") && rev.carries(Kind::Delete, "z", "x") && !rev.carries(Kind::Edit, "y", "x"));
         let cyc = Flow::parse("a -> b; b -> a").unwrap();
-        assert!(cyc.carries(Kind::Edit, "a", "a"), "a cycle lets a site carry to its own other replicas");
+        assert!(cyc.carries(Kind::Edit, "a", "a"), "a cycle lets a side carry to its own other locations");
         assert!(Flow::parse("").unwrap().is_empty());
         assert_eq!(Flow::parse("a -> b [edit]; a -> b [delete]").unwrap().edges().len(), 1, "repeated pairs merge their kinds");
-        assert_eq!(Flow::parse("my-dir -> other_dir").unwrap().sites(), BTreeSet::from(["my-dir", "other_dir"]));
+        assert_eq!(Flow::parse("my-dir -> other_dir").unwrap().sides(), BTreeSet::from(["my-dir", "other_dir"]));
     }
 
     #[test]
     fn flow_errors_describe_the_missing_piece() {
         let err = |t: &str| Flow::parse(t).unwrap_err().to_string();
         assert!(err("a b").contains("expected ->, <- or <->"));
-        assert!(err("a ->").contains("expected a site"));
+        assert!(err("a ->").contains("expected a side"));
         assert!(err("a -> {b,}").contains("inside braces"));
         assert!(err("a -> b [move]").contains("unknown kind"));
         assert!(err("a -> b []").contains("carries nothing"));
@@ -485,16 +485,16 @@ mod tests {
 
     #[test]
     fn rules_parse_orderings_and_properties() {
-        let rules = parse_rules("a > b; c < d; {a, b} mtime c; size").unwrap();
+        let rules = parse_rules("a > b; c < d; {a, b} newer c; larger").unwrap();
         assert_eq!(rules[0], Rule::Beats { winner: "a".into(), loser: "b".into() });
         assert_eq!(rules[1], Rule::Beats { winner: "d".into(), loser: "c".into() });
-        assert_eq!(rules[2], Rule::Compare { pair: Some(("a".into(), "c".into())), by: Property::Mtime });
-        assert_eq!(rules[3], Rule::Compare { pair: Some(("b".into(), "c".into())), by: Property::Mtime });
-        assert_eq!(rules[4], Rule::Compare { pair: None, by: Property::Size });
+        assert_eq!(rules[2], Rule::Compare { pair: Some(("a".into(), "c".into())), by: Property::Newer });
+        assert_eq!(rules[3], Rule::Compare { pair: Some(("b".into(), "c".into())), by: Property::Newer });
+        assert_eq!(rules[4], Rule::Compare { pair: None, by: Property::Larger });
         assert!(parse_rules("a > a").is_err());
         assert!(parse_rules("a older b").is_err());
         assert!(parse_rules("a -> b").is_err());
-        assert_eq!(rule_sites(&rules), BTreeSet::from(["a", "b", "c", "d"]));
+        assert_eq!(rule_sides(&rules), BTreeSet::from(["a", "b", "c", "d"]));
         let err = parse_rules("{a, b}").unwrap_err().to_string();
         assert!(err.contains("expected >, < or a property"), "{err}");
     }
@@ -505,7 +505,7 @@ mod tests {
         let text = f.to_string();
         assert_eq!(text, "source -> dest [edit create delete]; dest -> source [edit create]");
         assert_eq!(Flow::parse(&text).unwrap(), f);
-        let p = Policy::parse("a -> b", "a > b; mtime").unwrap();
-        assert_eq!(p.fingerprint_text(), "a -> b [edit create] ; resolve: a > b; mtime");
+        let p = Policy::parse("a -> b", "a > b; newer").unwrap();
+        assert_eq!(p.fingerprint_text(), "a -> b [edit create] ; resolve: a > b; newer");
     }
 }

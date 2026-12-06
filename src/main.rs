@@ -18,7 +18,7 @@ use replica::config;
 use replica::dashboard::{self, Dashboard, Runtime, take_snapshot};
 use replica::engine::{Engine, STOP};
 use replica::event::{Event, Hook, Stamped};
-use replica::medium::Local;
+use replica::disk::Local;
 use replica::store::Store;
 use replica::watch::{Notice, Watch};
 
@@ -41,11 +41,11 @@ fn install_signal_handlers() {
 fn render_line(e: &Event) -> String {
     let stamp = DateTime::<LocalTime>::from(SystemTime::now()).format("%Y-%m-%d %H:%M:%S");
     let key = e.key();
-    let rel = e.relation();
-    match (rel.is_empty(), key.is_empty()) {
+    let job = e.job();
+    match (job.is_empty(), key.is_empty()) {
         (true, _) => format!("{stamp} {}", e.text()),
-        (false, true) => format!("{stamp} {rel} {}", e.text()),
-        (false, false) => format!("{stamp} {rel} {key} {}", e.text()),
+        (false, true) => format!("{stamp} {job} {}", e.text()),
+        (false, false) => format!("{stamp} {job} {key} {}", e.text()),
     }
 }
 
@@ -74,25 +74,28 @@ fn run(argv: &[String]) -> Result<i32> {
         Command::Help => { println!("{}", cli::USAGE); Ok(0) }
         Command::Version => { println!("replica {}", env!("CARGO_PKG_VERSION")); Ok(0) }
         Command::Check { config } => cli::check(&config),
-        Command::Explain { config, relation } => { print!("{}", cli::explain(&config, relation.as_deref())?); Ok(0) }
-        Command::Plan { config, relation } => { print!("{}", cli::plan(&config, relation.as_deref())?); Ok(0) }
-        Command::Forget { config, relation, replica } => { println!("{}", cli::forget(&config, &relation, &replica)?); Ok(0) }
+        Command::Explain { config, job } => { print!("{}", cli::explain(&config, job.as_deref())?); Ok(0) }
+        Command::Plan { config, job } => { print!("{}", cli::plan(&config, job.as_deref())?); Ok(0) }
+        Command::Forget { config, job, location } => { println!("{}", cli::forget(&config, &job, &location)?); Ok(0) }
         Command::Status { port, json } => { print!("{}", cli::status(&port, json)?); Ok(0) }
-        Command::History { port, relation, json } => { print!("{}", cli::history(&port, &relation, json)?); Ok(0) }
+        Command::History { port, job, json } => { print!("{}", cli::history(&port, &job, json)?); Ok(0) }
         Command::Control { port, action } => { println!("{}", cli::control(&port, &format!("/{action}"))?); Ok(0) }
-        Command::Gate { port, closed, relation } => {
-            let mut path = format!("/gate?to={}", if closed { "closed" } else { "open" });
-            if let Some(rel) = relation {
-                path.push_str(&format!("&rel={}", replica::dashboard::http::url_encode(&rel)));
+        Command::Start { config } => { println!("{}", replica::service::start(&config)?); Ok(0) }
+        Command::Stop => { println!("{}", replica::service::stop()?); Ok(0) }
+        Command::Restart => { println!("{}", replica::service::restart()?); Ok(0) }
+        Command::ReadOnly { port, on, job } => {
+            let mut path = format!("/read-only?to={}", if on { "on" } else { "off" });
+            if let Some(job) = job {
+                path.push_str(&format!("&job={}", replica::dashboard::http::url_encode(&job)));
             }
             println!("{}", cli::control(&port, &path)?);
             Ok(0)
         }
-        Command::Run { config, once, gate } => run_daemon(&config, once, gate),
+        Command::Run { config, once, read_only } => run_daemon(&config, once, read_only),
     }
 }
 
-/// Build the event hooks. Events go to standard error, to the runtime counters, to the log file of each relation configured with one, and to the dashboard's activity list.
+/// Build the event hooks. Events go to standard error, to the runtime counters, to the log file of each job configured with one, and to the dashboard's activity list.
 fn build_hooks(loaded: &config::Loaded, runtime: &Arc<Runtime>, events: &Arc<Mutex<VecDeque<Stamped>>>, cap: usize) -> Result<Vec<Hook>> {
     let mut hooks: Vec<Hook> = vec![Box::new(|e: &Event| {
         // Skip the log line for a cycle with no operations and no errors, since such a cycle is routine.
@@ -102,19 +105,19 @@ fn build_hooks(loaded: &config::Loaded, runtime: &Arc<Runtime>, events: &Arc<Mut
     })];
     let rt = runtime.clone();
     hooks.push(Box::new(move |e: &Event| match e {
-        Event::Resolved { ops, .. } => { rt.ops_applied.fetch_add(*ops as u64, Ordering::Relaxed); }
-        Event::Errored { .. } | Event::StaleIntent { .. } => { rt.errors.fetch_add(1, Ordering::Relaxed); }
+        Event::Synced { ops, .. } => { rt.ops_applied.fetch_add(*ops as u64, Ordering::Relaxed); }
+        Event::Errored { .. } | Event::Interrupted { .. } => { rt.errors.fetch_add(1, Ordering::Relaxed); }
         _ => {}
     }));
-    for rel in &loaded.relations {
-        let Some(path) = &rel.log else { continue };
+    for job in &loaded.jobs {
+        let Some(path) = &job.log else { continue };
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         let file = Mutex::new(fs::OpenOptions::new().create(true).append(true).open(path).with_context(|| format!("opening log {}", path.display()))?);
-        let name = rel.name.clone();
+        let name = job.name.clone();
         hooks.push(Box::new(move |e: &Event| {
-            if e.relation() == name {
+            if e.job() == name {
                 let _ = writeln!(file.lock().unwrap(), "{}", render_line(e));
             }
         }));
@@ -134,7 +137,7 @@ fn build_hooks(loaded: &config::Loaded, runtime: &Arc<Runtime>, events: &Arc<Mut
 }
 
 /// The run subcommand: start the daemon and run cycles until it stops. With --once it runs a single cycle and returns 1 if that cycle had errors.
-fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
+fn run_daemon(config_path: &Path, once: bool, read_only_flag: bool) -> Result<i32> {
     let (loaded, problems) = cli::load_checked(config_path)?;
     let state = loaded.settings.state.clone().context("the config needs a top-level state directory to run")?;
     fs::create_dir_all(&state).with_context(|| format!("creating {}", state.display()))?;
@@ -144,7 +147,7 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
     let lock_path = state.join("replica.lock");
     let lock = fs::File::create(&lock_path).with_context(|| format!("creating {}", lock_path.display()))?;
     if let Err(e) = lock.try_lock() {
-        bail!("another replica is running against {} (lock {}): {e}", state.display(), lock_path.display());
+        bail!("replica is already running with the state folder {} ({e}). Run `replica stop` first", state.display());
     }
     let _lock = lock;
 
@@ -186,14 +189,14 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
 
     let settings = loaded.settings.clone();
     let store = Store::open(&state.join("state.db"))?;
-    let blobs = Blobs { dir: state.join("blobs"), cap: settings.archive_cap };
-    let mut eng = Engine::new(store, blobs.clone(), Box::new(Local), loaded.relations, hooks, state.clone());
-    eng.reserved = config::reserved_paths(&settings, &eng.relations);
-    if settings.gate || gate_flag {
-        eng.set_global_gate(true);
+    let blobs = Blobs { dir: state.join("blobs"), max_size: settings.archive_max_size };
+    let mut eng = Engine::new(store, blobs.clone(), Box::new(Local), loaded.jobs, hooks, state.clone());
+    eng.reserved = config::reserved_paths(&settings, &eng.jobs);
+    if settings.read_only || read_only_flag {
+        eng.set_all_read_only(true);
     }
-    let n_relations = eng.relations.len();
-    let gate_open = !eng.gates.globally_gated();
+    let n_jobs = eng.jobs.len();
+    let all_read_only = eng.read_only.all_read_only();
     // Keep the watcher in this binding until the loop ends, since dropping it stops the notifications.
     let _watch = if settings.watch {
         let (ntx, nrx) = mpsc::channel::<Notice>();
@@ -205,7 +208,7 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
                 }
             }
         });
-        match Watch::start(&eng.relations, &Local, ntx) {
+        match Watch::start(&eng.jobs, &Local, ntx) {
             Ok(w) => {
                 runtime.watching.store(true, Ordering::Relaxed);
                 *runtime.watched_roots.lock().unwrap() = w.roots();
@@ -219,12 +222,12 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
     } else {
         None
     };
-    let gates = eng.gates.clone();
+    let read_only = eng.read_only.clone();
     let engine = Arc::new(Mutex::new(eng));
     eprintln!(
-        "replica {} pid {}: {} from {}, state in {}, gate {}, watch {}{}",
-        runtime.version, runtime.pid, dashboard::plural(n_relations, "relation"), dashboard::tilde(config_path), dashboard::tilde(&state),
-        if gate_open { "open" } else { "closed" },
+        "replica {} pid {}: {} from {}, state in {}, {}, watch {}{}",
+        runtime.version, runtime.pid, dashboard::plural(n_jobs, "job"), dashboard::tilde(config_path), dashboard::tilde(&state),
+        if all_read_only { "read-only" } else { "writing" },
         if _watch.is_some() { "on" } else { "off" },
         match &settings.dashboard {
             Some(d) => format!(", dashboard at http://localhost:{}", d.port),
@@ -238,7 +241,7 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
         let revalidate_path = config_path.to_path_buf();
         dashboard::serve(Arc::new(Dashboard {
             engine: engine.clone(),
-            gates: gates.clone(),
+            read_only: read_only.clone(),
             events,
             rt: runtime.clone(),
             config: dash.clone(),
@@ -250,14 +253,14 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
     *runtime.cleared_intents.lock().unwrap() = cleared;
 
     let interval = settings.interval;
-    let debounce = settings.debounce;
+    let watch_delay = settings.watch_delay;
     let has_dashboard = settings.dashboard.is_some();
     let exit = |rt: &Runtime| -> i32 {
         let code = rt.exit_code.load(Ordering::SeqCst);
         eprintln!("replica pid {}: stopping with status {code}", rt.pid);
         code
     };
-    // Run a cycle over all relations, or over the dirty ones alone. Afterwards publish a snapshot for the dashboard and log a summary if the cycle applied an operation or hit an error.
+    // Run a cycle over all jobs, or over the dirty ones alone. Afterwards publish a snapshot for the dashboard and log a summary if the cycle applied an operation or hit an error.
     let run_cycle = |only: Option<&BTreeSet<String>>, paused: bool| -> Result<u64> {
         let begun = SystemTime::now();
         let timer = Instant::now();
@@ -290,7 +293,7 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
             return Ok(exit(&runtime));
         }
         let now = Instant::now();
-        // Run a full cycle once the schedule is due. Otherwise, once the debounce period after the last notice has passed, run an early cycle over the dirty relations alone.
+        // Run a full cycle once the schedule is due. Otherwise, once the watch_delay period after the last notice has passed, run an early cycle over the dirty jobs alone.
         if !paused && now >= deadline {
             let errors = run_cycle(None, false)?;
             runtime.dirty.lock().unwrap().clear();
@@ -342,17 +345,17 @@ fn run_daemon(config_path: &Path, once: bool, gate_flag: bool) -> Result<i32> {
                 deadline = Instant::now();
                 eprintln!("dashboard: resumed");
             }
-            Ok(Msg::Command(dashboard::Command::Gate { relation, closed })) => {
+            Ok(Msg::Command(dashboard::Command::ReadOnly { job, on })) => {
                 let eng = engine.lock().unwrap();
-                match relation {
-                    Some(rel) => eng.set_relation_gate(&rel, closed),
-                    None => eng.set_global_gate(closed),
+                match job {
+                    Some(job) => eng.set_job_read_only(&job, on),
+                    None => eng.set_all_read_only(on),
                 }
             }
             Ok(Msg::Command(dashboard::Command::Stop)) | Err(RecvTimeoutError::Disconnected) => return Ok(exit(&runtime)),
-            Ok(Msg::Notice(Notice::Changed { relations, .. })) => {
-                runtime.dirty.lock().unwrap().extend(relations);
-                dirty_deadline = Some(Instant::now() + debounce);
+            Ok(Msg::Notice(Notice::Changed { jobs, .. })) => {
+                runtime.dirty.lock().unwrap().extend(jobs);
+                dirty_deadline = Some(Instant::now() + watch_delay);
             }
             Err(RecvTimeoutError::Timeout) => {}
         }

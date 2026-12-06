@@ -16,7 +16,7 @@ use crate::store::Store;
 #[derive(Clone, Debug)]
 pub struct Blobs {
     pub dir: PathBuf,
-    pub cap: u64,
+    pub max_size: u64,
 }
 
 /// A reader wrapper that hashes and counts the bytes read through it.
@@ -107,11 +107,11 @@ impl Blobs {
         Ok(())
     }
 
-    /// Evict archived revisions until their total size fits under the cap. The oldest row of the relation with the most archived bytes is deleted first, along with its blob if no other row refers to it. Row `keep` is exempt, so the caller can protect the revision it has just archived.
+    /// Evict archived revisions until their total size fits under the cap. The oldest row of the job with the most archived bytes is deleted first, along with its blob if no other row refers to it. Row `keep` is exempt, so the caller can protect the revision it has just archived.
     pub fn evict(&self, store: &Store, keep: i64) -> Result<()> {
-        while store.archive_unique_bytes()? > self.cap {
-            let Some(relation) = store.archive_largest_relation(keep)? else { break };
-            let Some((row, hash)) = store.archive_oldest_row(&relation, keep)? else { break };
+        while store.archive_unique_bytes()? > self.max_size {
+            let Some(job) = store.archive_largest_job(keep)? else { break };
+            let Some((row, hash)) = store.archive_oldest_row(&job, keep)? else { break };
             store.archive_delete_row(row)?;
             self.sweep(store, &hash)?;
         }
@@ -144,7 +144,7 @@ mod tests {
     #[test]
     fn staging_is_content_addressed_and_idempotent() {
         let tmp = TempDir::new().unwrap();
-        let blobs = Blobs { dir: tmp.path().join("blobs"), cap: 1 << 20 };
+        let blobs = Blobs { dir: tmp.path().join("blobs"), max_size: 1 << 20 };
         let (h1, n1) = blobs.stage_bytes(b"hello").unwrap();
         let (h2, n2) = blobs.stage_bytes(b"hello").unwrap();
         assert_eq!((h1, n1), (h2, n2));

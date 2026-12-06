@@ -317,8 +317,8 @@ impl Pattern {
 
     /// The part of `path` below the root, or None if the path is not below it.
     pub fn tail(&self, path: &Path) -> Option<String> {
-        let rel = path.strip_prefix(&self.root).ok()?;
-        let text = rel.to_string_lossy().into_owned();
+        let job = path.strip_prefix(&self.root).ok()?;
+        let text = job.to_string_lossy().into_owned();
         if text.is_empty() { None } else { Some(text) }
     }
 

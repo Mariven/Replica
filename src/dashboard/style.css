@@ -58,7 +58,7 @@ html {
     }
 }
 
-.tag, .plan-label, .gate-state, .daemon-controls button, .ok, .warn, .bad {
+.tag, .plan-label, .read-only-state, .daemon-controls button, .ok, .warn, .bad {
     --role-color: var(--color-semantic-neutral);
     --role-color-main: var(--role-color);
     --role-color-heavy: color-mix(in srgb, var(--role-color), var(--foreground-axis) var(--heavy-blend-ratio));
@@ -158,18 +158,18 @@ header {
     }
 }
 
-.gate-label { font-size: 0.85em; color: var(--color-text-light); margin: 0 4px }
-.gate-switch {
+.read-only-label { font-size: 0.85em; color: var(--color-text-light); margin: 0 4px }
+.read-only-switch {
     display: inline-flex;
     border: 1px solid var(--color-main-border-light);
     border-radius: 4px;
     overflow: hidden;
     vertical-align: middle;
     & form { display: contents }
-    & > * + * > .gate-button, & > * + .gate-state { border-left: 1px solid var(--color-main-border-light) }
+    & > * + * > .read-only-button, & > * + .read-only-state { border-left: 1px solid var(--color-main-border-light) }
     &.disabled { opacity: 0.5 }
 }
-.gate-button, .gate-state {
+.read-only-button, .read-only-state {
     border: 0;
     background: transparent;
     color: var(--color-text-light);
@@ -178,12 +178,12 @@ header {
     line-height: 18px;
     padding: 0 8px;
 }
-.gate-button {
+.read-only-button {
     cursor: pointer;
     border-radius: 0;
     &:hover { font-weight: bold; backdrop-filter: var(--button-filter-hover) }
 }
-.gate-state.current { color: var(--role-color-inline); background-color: var(--role-color-inline-bg) }
+.read-only-state.current { color: var(--role-color-inline); background-color: var(--role-color-inline-bg) }
 
 .status-strip {
     display: flex;
@@ -222,7 +222,7 @@ section {
 }
 .section-controls { margin-left: auto; display: flex; gap: 10px; align-items: center }
 
-.locations {
+.patterns {
     display: flex;
     flex-wrap: wrap;
     gap: 2px 26px;
@@ -274,7 +274,7 @@ tr:hover td { background-color: var(--color-main-border-light) }
     &:hover { background-color: var(--color-main-border-light) }
     & .event-age { width: 88px; flex: none; text-align: right; color: var(--color-text-light); font-size: 0.9em }
     & .event-kind { width: 84px; flex: none; text-align: center }
-    & .event-relation { width: 110px; flex: none }
+    & .event-job { width: 110px; flex: none }
 }
 
 .banner {
@@ -296,10 +296,10 @@ tr:hover td { background-color: var(--color-main-border-light) }
     .status-strip { flex-direction: column }
     .stat { border-right: 0; border-bottom: 1px solid var(--color-main-border-light) }
     .stat:last-child { border-bottom: 0 }
-    .locations { flex-direction: column; gap: 2px }
+    .patterns { flex-direction: column; gap: 2px }
     table { display: block; overflow-x: auto }
     .event { flex-wrap: wrap }
-    .event .event-relation { width: auto }
+    .event .event-job { width: auto }
 }
 
 @media (prefers-reduced-motion: reduce) {

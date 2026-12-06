@@ -1,4 +1,4 @@
-//! Shell commands run by the daemon. Actions run in response to events, and transforms rewrite content on its way from one site to another. Each command can use `${name}` placeholders and has a timeout. Its output goes into the event that reports the run.
+//! Shell commands run by the daemon. Actions run in response to events, and transforms rewrite content on its way from one side to another. Each command can use `${name}` placeholders and has a timeout. Its output goes into the event that reports the run.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -105,16 +105,16 @@ pub fn run(shell: &Shell, cwd: &Path, env: &BTreeMap<String, String>) -> Result<
     Ok(Outcome { status, timed_out, output })
 }
 
-/// The events a relation can run an action on, named by the keys under `on`.
+/// The events a job can run an action on, named by the keys under `on`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trigger {
-    /// Once per cycle in which the relation applied at least one operation.
+    /// Once per cycle in which the job applied at least one operation.
     Changed,
     /// Once per applied operation.
-    Resolved,
-    /// When a closed gate holds a key's plan, and again if the plan changes.
-    Held,
-    /// When replicas of a key are held because of a conflict or an unreadable file, and again if the reasons change.
+    Synced,
+    /// When a closed read_only holds a key's plan, and again if the plan changes.
+    Blocked,
+    /// When locations of a key are held because of a conflict or an unreadable file, and again if the reasons change.
     Conflict,
     /// When deciding or applying a key fails, and again if the error changes.
     Error,
@@ -125,8 +125,8 @@ impl Trigger {
     pub fn parse(word: &str) -> Option<Trigger> {
         match word {
             "changed" => Some(Trigger::Changed),
-            "resolved" => Some(Trigger::Resolved),
-            "held" => Some(Trigger::Held),
+            "synced" => Some(Trigger::Synced),
+            "blocked" => Some(Trigger::Blocked),
             "conflict" => Some(Trigger::Conflict),
             "error" => Some(Trigger::Error),
             _ => None,
@@ -137,8 +137,8 @@ impl Trigger {
     pub fn word(self) -> &'static str {
         match self {
             Trigger::Changed => "changed",
-            Trigger::Resolved => "resolved",
-            Trigger::Held => "held",
+            Trigger::Synced => "synced",
+            Trigger::Blocked => "blocked",
             Trigger::Conflict => "conflict",
             Trigger::Error => "error",
         }
@@ -147,37 +147,37 @@ impl Trigger {
     /// The trigger for an event, if any. No single event corresponds to `Changed`, so the engine fires it on its own once per cycle.
     pub fn of(event: &Event) -> Option<Trigger> {
         match event {
-            Event::Resolved { ops, .. } if *ops > 0 => Some(Trigger::Resolved),
-            Event::Held { .. } => Some(Trigger::Held),
+            Event::Synced { ops, .. } if *ops > 0 => Some(Trigger::Synced),
+            Event::Blocked { .. } => Some(Trigger::Blocked),
             Event::Skipped { .. } => Some(Trigger::Conflict),
-            Event::Errored { .. } | Event::StaleIntent { .. } => Some(Trigger::Error),
+            Event::Errored { .. } | Event::Interrupted { .. } => Some(Trigger::Error),
             _ => None,
         }
     }
 }
 
-/// A relation's actions, from its `on` block.
+/// A job's actions, from its `on` block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Actions {
     pub on: BTreeMap<Trigger, Shell>,
 }
 
 impl Actions {
-    /// True if the relation has no actions.
+    /// True if the job has no actions.
     pub fn is_empty(&self) -> bool {
         self.on.is_empty()
     }
 
     /// Run the action for a trigger and return an event describing the run, or None if the trigger has no action. The variables fill the command's placeholders and also go into its environment as `REPLICA_<NAME>`.
-    pub fn fire(&self, trigger: Trigger, relation: &str, vars: &BTreeMap<String, String>, cwd: &Path) -> Option<Event> {
+    pub fn fire(&self, trigger: Trigger, job: &str, vars: &BTreeMap<String, String>, cwd: &Path) -> Option<Event> {
         let shell = self.on.get(&trigger)?;
         let text = expand(&shell.text, vars);
         let mut env: BTreeMap<String, String> = vars.iter().map(|(k, v)| (format!("REPLICA_{}", k.to_ascii_uppercase()), v.clone())).collect();
         env.insert("REPLICA_EVENT".into(), trigger.word().into());
         let name = trigger.word().to_owned();
         Some(match run(&Shell { text: text.clone(), timeout: shell.timeout }, cwd, &env) {
-            Ok(outcome) => Event::Action { relation: relation.to_owned(), name, ok: outcome.ok(), detail: format!("`{text}` {}", outcome.summary()) },
-            Err(e) => Event::Action { relation: relation.to_owned(), name, ok: false, detail: format!("`{text}`: {e:#}") },
+            Ok(outcome) => Event::Action { job: job.to_owned(), name, ok: outcome.ok(), detail: format!("`{text}` {}", outcome.summary()) },
+            Err(e) => Event::Action { job: job.to_owned(), name, ok: false, detail: format!("`{text}`: {e:#}") },
         })
     }
 }
@@ -233,11 +233,11 @@ mod tests {
     fn actions_fire_with_event_variables_in_the_environment() {
         let tmp = TempDir::new().unwrap();
         let marker = tmp.path().join("ran");
-        let actions = Actions { on: [(Trigger::Resolved, Shell { text: format!("echo \"$REPLICA_KEY ${{path}}\" > {}", marker.display()), timeout: DEFAULT_TIMEOUT })].into_iter().collect() };
-        let ev = actions.fire(Trigger::Resolved, "r", &vars(&[("key", "f.txt"), ("path", "/x/f.txt")]), tmp.path()).unwrap();
+        let actions = Actions { on: [(Trigger::Synced, Shell { text: format!("echo \"$REPLICA_KEY ${{path}}\" > {}", marker.display()), timeout: DEFAULT_TIMEOUT })].into_iter().collect() };
+        let ev = actions.fire(Trigger::Synced, "r", &vars(&[("key", "f.txt"), ("path", "/x/f.txt")]), tmp.path()).unwrap();
         assert!(matches!(ev, Event::Action { ok: true, .. }), "{ev:?}");
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "f.txt /x/f.txt");
-        assert!(actions.fire(Trigger::Held, "r", &BTreeMap::new(), tmp.path()).is_none());
+        assert!(actions.fire(Trigger::Blocked, "r", &BTreeMap::new(), tmp.path()).is_none());
     }
 
     #[test]

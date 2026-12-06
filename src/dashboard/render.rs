@@ -1,4 +1,4 @@
-//! HTML for the dashboard pages. From top to bottom, the main page has the header, the status strip, any unfinished operations, a section for each relation, and the activity list.
+//! HTML for the dashboard pages. From top to bottom, the main page has the header, the status strip, any unfinished operations, a section for each job, and the activity list.
 
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use crate::blobs::Blobs;
 use crate::config::DashboardConfig;
-use crate::engine::{RelationReport, RelationState, Report, RowView};
+use crate::engine::{JobReport, JobState, Report, RowView};
 use crate::event::{Stamped, Tone};
 use crate::observe::{Observation, Transition, hex, short_hash};
 use crate::store::ArchiveEntry;
@@ -18,12 +18,12 @@ use super::{Runtime, Snapshot, fmt_ago, fmt_clock, fmt_dur, fmt_size, fmt_stamp,
 pub const CSS: &str = include_str!("style.css");
 pub const FAVICON: &str = include_str!("favicon.svg");
 
-const HEAD: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>replica</title>\
+const HEAD: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>location</title>\
     <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-    <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\
-    <link rel=\"stylesheet\" href=\"/style.css\">";
+    <link job=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\
+    <link job=\"stylesheet\" href=\"/style.css\">";
 
-/// Rows shown in a relation's table before it is cut off. Pending rows and rows in sync each get this many.
+/// Rows shown in a job's table before it is cut off. Pending rows and rows in sync each get this many.
 const ROW_CAP: usize = 50;
 /// Archived versions shown on the history page before it is cut off.
 const HISTORY_CAP: usize = 100;
@@ -37,7 +37,7 @@ pub struct PageData<'a> {
     pub rt: &'a Runtime,
     pub dash: &'a DashboardConfig,
     pub blobs: &'a Blobs,
-    /// The relation to show in full, from `?rel=<name>&all=1`.
+    /// The job to show in full, from `?job=<name>&all=1`.
     pub show_all: Option<String>,
 }
 
@@ -68,68 +68,68 @@ fn tone_class(t: Tone) -> &'static str {
     }
 }
 
-/// The writing/gated switch for a relation, or for all writes if `relation` is None. The current state shows as a highlighted label, and the other state is a button that flips the gate. With `disabled_note`, the switch does nothing and shows the note on hover.
-fn gate_switch(relation: Option<&str>, gated: bool, disabled_note: Option<&str>) -> String {
-    let target = |to: &str| match relation {
-        Some(rel) => format!("/gate?rel={}&to={to}", url_encode(rel)),
-        None => format!("/gate?to={to}"),
+/// The switch between writing and read-only mode, for one job or for every job if `job` is None. The current mode shows as a highlighted label, and the other mode is a button that switches to it. With `disabled_note`, the switch does nothing and shows the note on hover.
+fn read_only_switch(job: Option<&str>, read_only: bool, disabled_note: Option<&str>) -> String {
+    let target = |to: &str| match job {
+        Some(job) => format!("/read-only?job={}&to={to}", url_encode(job)),
+        None => format!("/read-only?to={to}"),
     };
     if let Some(note) = disabled_note {
-        return format!("<span class=\"gate-switch disabled\" title=\"{}\"><span class=\"gate-state\">writing</span><span class=\"gate-state\">gated</span></span>", esc(note));
+        return format!("<span class=\"read-only-switch disabled\" title=\"{}\"><span class=\"read-only-state\">writing</span><span class=\"read-only-state\">read-only</span></span>", esc(note));
     }
-    let (writing, gated_seg) = if gated {
+    let (writing, read_only_seg) = if read_only {
         (
-            format!("<form method=\"post\" action=\"{}\"><button class=\"gate-button\" title=\"Open the gate. The next sync applies pending changes.\">writing</button></form>", target("open")),
-            "<span class=\"gate-state current warn\">gated</span>".to_string(),
+            format!("<form method=\"post\" action=\"{}\"><button class=\"read-only-button\" title=\"Allow changes to files again. The next sync makes the waiting changes.\">writing</button></form>", target("off")),
+            "<span class=\"read-only-state current warn\">read-only</span>".to_string(),
         )
     } else {
         (
-            "<span class=\"gate-state current ok\">writing</span>".to_string(),
-            format!("<form method=\"post\" action=\"{}\"><button class=\"gate-button\" title=\"Close the gate. Replica keeps planning and reporting without writing files.\">gated</button></form>", target("closed")),
+            "<span class=\"read-only-state current ok\">writing</span>".to_string(),
+            format!("<form method=\"post\" action=\"{}\"><button class=\"read-only-button\" title=\"Stop changing files. Replica still checks for changes and shows what it would do.\">read-only</button></form>", target("on")),
         )
     };
-    format!("<span class=\"gate-switch\">{writing}{gated_seg}</span>")
+    format!("<span class=\"read-only-switch\">{writing}{read_only_seg}</span>")
 }
 
-/// Tag markup for a relation state.
-fn state_tag(state: &RelationState) -> String {
+/// Tag markup for a job state.
+fn state_tag(state: &JobState) -> String {
     match state {
-        RelationState::Error => tag("bad", "failed"),
-        RelationState::Unavailable => tag("warn", "unavailable"),
-        RelationState::Awaiting(n) => tag("warn", &format!("{n} awaiting sync")),
-        RelationState::Held(n) => tag("warn", &format!("{n} held by gate")),
-        RelationState::Degraded => tag("warn", "partly unreadable"),
-        RelationState::FolderMissing => tag("warn", "folder missing"),
-        RelationState::InSync => tag("ok", "in sync"),
+        JobState::Error => tag("bad", "failed"),
+        JobState::Unavailable => tag("warn", "unavailable"),
+        JobState::Waiting(n) => tag("warn", &format!("{n} waiting")),
+        JobState::Blocked(n) => tag("warn", &format!("{n} blocked by read-only mode")),
+        JobState::Degraded => tag("warn", "partly unreadable"),
+        JobState::FolderMissing => tag("warn", "folder missing"),
+        JobState::InSync => tag("ok", "in sync"),
     }
 }
 
-/// Tags for counts of awaiting and held rows, or the state tag when neither applies.
-fn count_tags(awaiting: usize, held: usize, fallback: &RelationState) -> String {
+/// Tags for the counts of waiting and blocked rows, or the state tag when both counts are zero.
+fn count_tags(waiting: usize, blocked: usize, fallback: &JobState) -> String {
     let mut parts = Vec::new();
-    if awaiting > 0 {
-        parts.push(tag("warn", &format!("{awaiting} awaiting sync")));
+    if waiting > 0 {
+        parts.push(tag("warn", &format!("{waiting} waiting")));
     }
-    if held > 0 {
-        parts.push(tag("warn", &format!("{held} held by gate")));
+    if blocked > 0 {
+        parts.push(tag("warn", &format!("{blocked} blocked by read-only mode")));
     }
     if parts.is_empty() { state_tag(fallback) } else { parts.join(" ") }
 }
 
 /// The header with the process controls.
-fn header(rt: &Runtime, globally_gated: bool) -> String {
+fn header(rt: &Runtime, all_read_only: bool) -> String {
     let paused = rt.paused.load(Ordering::Relaxed);
-    let pause = if paused { button("/resume", "resume", "", "Resume the schedule, starting with a sync.", None) } else { button("/pause", "pause", "", "Hold the schedule; the dashboard keeps answering.", None) };
+    let pause = if paused { button("/resume", "resume", "", "Start syncing again, beginning with a sync now.", None) } else { button("/pause", "pause", "", "Stop syncing until you resume. The dashboard keeps working.", None) };
     format!(
         "<header><span class=\"app-name\">Replica</span><span class=\"text-light\">{}</span>{}{}\
-         <div class=\"daemon-controls\"><span class=\"gate-label\">all writes</span>{}{}{pause}{}{}</div></header>",
+         <div class=\"daemon-controls\"><span class=\"read-only-label\">every job</span>{}{}{pause}{}{}</div></header>",
         rt.version,
         if paused { format!(" {}", tag("warn", "paused")) } else { String::new() },
-        if globally_gated { " <span class=\"tag warn\" title=\"No files are written until the gate opens.\">all writes gated</span>".to_string() } else { String::new() },
-        gate_switch(None, globally_gated, None),
-        button("/sync", "sync now", "", "Run a sync now instead of waiting for the next scheduled one.", None),
-        button("/restart", "restart", "", "Reload the configuration by restarting under launchd.", None),
-        button("/halt", "halt", "bad", "Stop replica.", Some("Stop replica? launchd leaves it stopped until you start it again.")),
+        if all_read_only { " <span class=\"tag warn\" title=\"Replica changes no files until you switch back to writing.\">read-only</span>".to_string() } else { String::new() },
+        read_only_switch(None, all_read_only, None),
+        button("/sync", "sync now", "", "Sync every job now.", None),
+        button("/restart", "restart", "", "Restart replica so that it reads the config again.", None),
+        button("/stop", "stop", "bad", "Stop replica.", Some("Stop replica? It stays stopped until you run replica start.")),
     )
 }
 
@@ -139,7 +139,7 @@ fn stat(label: &str, value: String) -> String {
 }
 
 /// The status strip below the header. It has cells for the process, the configuration path, the database, sync timing, the watch state, this run's counters, the archive, and the overall state.
-fn status_strip(v: &PageData, states: &[RelationState]) -> String {
+fn status_strip(v: &PageData, states: &[JobState]) -> String {
     let (rt, report) = (v.rt, &v.snap.report);
     let now = SystemTime::now();
     let db_path = rt.state_dir.join("state.db");
@@ -150,8 +150,8 @@ fn status_strip(v: &PageData, states: &[RelationState]) -> String {
     let last = *rt.last_cycle.lock().unwrap();
     let next = *rt.next_cycle.lock().unwrap();
     let paused = rt.paused.load(Ordering::Relaxed);
-    let worst = states.iter().min().cloned().unwrap_or(RelationState::InSync);
-    let (total_awaiting, total_held) = totals(report);
+    let worst = states.iter().min().cloned().unwrap_or(JobState::InSync);
+    let (total_waiting, total_blocked) = totals(report);
     let mut h = String::from("<div class=\"status-strip\">");
     h.push_str(&stat("Process", format!("pid {}, up {}", rt.pid, fmt_dur(uptime))));
     h.push_str(&stat("Configuration", esc(&tilde(&rt.config_path))));
@@ -181,12 +181,12 @@ fn status_strip(v: &PageData, states: &[RelationState]) -> String {
     let error_note = if errors > 0 { format!(", <span class=\"bad\">{}</span>", plural(errors as usize, "error")) } else { String::new() };
     h.push_str(&stat("This run", format!("{}{error_note}", plural(ops as usize, "file operation"))));
     h.push_str(&stat("Archive", match &v.snap.blob_stats {
-        Ok((rows, bytes)) => format!("{}, {} of {}", plural(*rows as usize, "saved version"), fmt_size(*bytes), fmt_size(v.blobs.cap)),
+        Ok((rows, bytes)) => format!("{}, {} of {}", plural(*rows as usize, "saved version"), fmt_size(*bytes), fmt_size(v.blobs.max_size)),
         Err(e) => format!("<span class=\"bad\">unreadable: {}</span>", esc(e)),
     }));
     h.push_str(&stat("State", match worst {
-        RelationState::Awaiting(_) | RelationState::Held(_) => count_tags(total_awaiting, total_held, &worst),
-        RelationState::InSync => tag("ok", "everything in sync"),
+        JobState::Waiting(_) | JobState::Blocked(_) => count_tags(total_waiting, total_blocked, &worst),
+        JobState::InSync => tag("ok", "everything in sync"),
         other => state_tag(&other),
     }));
     h.push_str("</div>");
@@ -208,48 +208,48 @@ fn unfinished(v: &PageData) -> String {
         h.push_str(&format!("<div class=\"bad\">intent table unreadable: {}</div>", esc(e)));
     }
     for i in cleared.iter() {
-        h.push_str(&format!("<div class=\"bad\">{} {}: {} <span class=\"text-light\">(found at startup)</span></div>", esc(&i.relation), esc(&i.key.to_string()), esc(&i.detail)));
+        h.push_str(&format!("<div class=\"bad\">{} {}: {} <span class=\"text-light\">(found at startup)</span></div>", esc(&i.job), esc(&i.key.to_string()), esc(&i.detail)));
     }
     for i in live {
-        h.push_str(&format!("<div class=\"bad\">{} {}: {}</div>", esc(&i.relation), esc(&i.key.to_string()), esc(&i.detail)));
+        h.push_str(&format!("<div class=\"bad\">{} {}: {}</div>", esc(&i.job), esc(&i.key.to_string()), esc(&i.detail)));
     }
     h.push_str("</section>");
     h
 }
 
-/// A relation's section header, with its name, its file and location counts, its state tags, a link to its history, and its gate switch.
-fn relation_header(rel: &RelationReport, state: &RelationState, globally_gated: bool) -> String {
-    let (awaiting, held) = rel.counts(globally_gated);
+/// A job's section header, with its name, its file and location counts, its state tags, a link to its history, and its read_only switch.
+fn job_header(job: &JobReport, state: &JobState, all_read_only: bool) -> String {
+    let (waiting, blocked) = job.counts(all_read_only);
     let tags = match state {
-        RelationState::Awaiting(_) | RelationState::Held(_) => count_tags(awaiting, held, state),
+        JobState::Waiting(_) | JobState::Blocked(_) => count_tags(waiting, blocked, state),
         other => state_tag(other),
     };
     let controls = format!(
-        "<span class=\"section-controls\"><a href=\"/history?rel={}\" title=\"Overwritten and deleted versions kept in the archive.\">history</a>{}</span>",
-        url_encode(&rel.name),
-        gate_switch(Some(&rel.name), rel.gated, globally_gated.then_some("The global gate is closed, so this switch has no effect until it opens.")),
+        "<span class=\"section-controls\"><a href=\"/history?job={}\" title=\"Overwritten and deleted versions kept in the archive.\">history</a>{}</span>",
+        url_encode(&job.name),
+        read_only_switch(Some(&job.name), job.read_only, all_read_only.then_some("Every job is read-only, so this switch has no effect until every job is writing again.")),
     );
     format!(
         "<div class=\"section-header\"><b>{}</b><span class=\"text-medium\">{} across {}</span>{tags}{controls}</div>",
-        esc(&rel.name), plural(rel.rows.len(), "file"), plural(rel.replicas.len(), "location"),
+        esc(&job.name), plural(job.rows.len(), "file"), plural(job.locations.len(), "location"),
     )
 }
 
-/// A relation's sites, each followed by the patterns of its replicas. A replica whose root folder is missing gets a warning.
-fn locations(rel: &RelationReport) -> String {
-    let mut h = String::from("<div class=\"locations\">");
-    for site in &rel.sites {
-        let note = if site.notes.is_empty() { String::new() } else { format!(" <span class=\"text-light\">({})</span>", esc(&site.notes.join(", "))) };
-        let paths: Vec<String> = rel.replicas.iter().filter(|r| r.site == site.name).map(|r| {
+/// A job's sides, each followed by the patterns of its locations. A location whose root folder is missing gets a warning.
+fn patterns(job: &JobReport) -> String {
+    let mut h = String::from("<div class=\"patterns\">");
+    for side in &job.sides {
+        let note = if side.notes.is_empty() { String::new() } else { format!(" <span class=\"text-light\">({})</span>", esc(&side.notes.join(", "))) };
+        let paths: Vec<String> = job.locations.iter().filter(|r| r.side == side.name).map(|r| {
             format!("{}{}", esc(&tilde_str(&r.pattern)), if r.root_exists { "" } else { " <span class=\"warn\">(folder does not exist)</span>" })
         }).collect();
-        h.push_str(&format!("<span class=\"location\"><b>{}</b>{note} <span class=\"path\">{}</span></span>", esc(&site.name), paths.join(", ")));
+        h.push_str(&format!("<span class=\"location\"><b>{}</b>{note} <span class=\"path\">{}</span></span>", esc(&side.name), paths.join(", ")));
     }
     h.push_str("</div>");
     h
 }
 
-/// A file table cell, showing what was observed for a key at a replica and how it changed.
+/// A file table cell, showing what was observed for a key at a location and how it changed.
 fn cell(observation: &Observation, transition: Transition) -> String {
     match observation {
         Observation::Present(snap) => {
@@ -268,11 +268,11 @@ fn cell(observation: &Observation, transition: Transition) -> String {
     }
 }
 
-/// A row of the file table: the key with its plan or note, then a cell per replica.
-fn row(r: &RowView, gated: bool) -> String {
+/// A row of the file table: the key with its plan or note, then a cell per location.
+fn row(r: &RowView, read_only: bool) -> String {
     let plan = if !r.plan.is_empty() {
-        let verb = if gated { "held" } else { "next sync" };
-        format!("<div class=\"plan {}\"><span class=\"plan-label\">{verb}</span>{}</div>", if gated { "warn" } else { "" }, esc(&r.plan_text))
+        let verb = if read_only { "blocked" } else { "next sync" };
+        format!("<div class=\"plan {}\"><span class=\"plan-label\">{verb}</span>{}</div>", if read_only { "warn" } else { "" }, esc(&r.plan_text))
     } else if let Some(note) = &r.note {
         format!("<div class=\"plan\"><span class=\"plan-label\">waiting</span>{}</div>", esc(note))
     } else {
@@ -286,20 +286,20 @@ fn row(r: &RowView, gated: bool) -> String {
     h
 }
 
-/// A relation's file table. Pending rows come first, then rows in sync. Each group is cut off at ROW_CAP unless `show_all` is set, as it is when the request carries `all=1` for this relation.
-fn file_table(rel: &RelationReport, gated: bool, show_all: bool) -> String {
-    if rel.rows.is_empty() {
+/// A job's file table. Pending rows come first, then rows in sync. Each group is cut off at ROW_CAP unless `show_all` is set, as it is when the request carries `all=1` for this job.
+fn file_table(job: &JobReport, read_only: bool, show_all: bool) -> String {
+    if job.rows.is_empty() {
         return "<div class=\"text-light\" style=\"margin-top:6px\">no files yet</div>".to_string();
     }
     let mut h = String::from("<table><tr><th>file</th>");
-    for r in &rel.replicas {
+    for r in &job.locations {
         h.push_str(&format!("<th>{}</th>", esc(&r.name)));
     }
     h.push_str("</tr>");
     let cap = if show_all { usize::MAX } else { ROW_CAP };
-    let (pending, in_sync): (Vec<&RowView>, Vec<&RowView>) = rel.rows.iter().partition(|r| r.needs_attention());
+    let (pending, in_sync): (Vec<&RowView>, Vec<&RowView>) = job.rows.iter().partition(|r| r.needs_attention());
     for r in pending.iter().take(cap).chain(in_sync.iter().take(cap)) {
-        h.push_str(&row(r, gated));
+        h.push_str(&row(r, read_only));
     }
     h.push_str("</table>");
     let hidden_pending = pending.len().saturating_sub(cap);
@@ -307,32 +307,32 @@ fn file_table(rel: &RelationReport, gated: bool, show_all: bool) -> String {
     if hidden_pending + hidden_synced > 0 {
         let mut parts = Vec::new();
         if hidden_pending > 0 {
-            parts.push(format!("{hidden_pending} more awaiting sync"));
+            parts.push(format!("{hidden_pending} more waiting sync"));
         }
         if hidden_synced > 0 {
             parts.push(format!("{hidden_synced} more in sync"));
         }
-        h.push_str(&format!("<div class=\"more-files\">and {}; <a href=\"/?rel={}&all=1\">show all</a></div>", parts.join(" and "), url_encode(&rel.name)));
+        h.push_str(&format!("<div class=\"more-files\">and {}; <a href=\"/?job={}&all=1\">show all</a></div>", parts.join(" and "), url_encode(&job.name)));
     }
     h
 }
 
-/// A relation's section: its header, its locations, any warnings, then its file table. If the relation failed or is unavailable, the section ends early with a message in place of the table.
-fn relation_section(rel: &RelationReport, state: &RelationState, globally_gated: bool, show_all: bool) -> String {
-    let mut h = format!("<section>{}", relation_header(rel, state, globally_gated));
-    if let Some(e) = &rel.error {
+/// A job's section: its header, its patterns, any warnings, then its file table. If the job failed or is unavailable, the section ends early with a message in place of the table.
+fn job_section(job: &JobReport, state: &JobState, all_read_only: bool, show_all: bool) -> String {
+    let mut h = format!("<section>{}", job_header(job, state, all_read_only));
+    if let Some(e) = &job.error {
         h.push_str(&format!("<div class=\"bad\">{}</div></section>", esc(e)));
         return h;
     }
-    h.push_str(&locations(rel));
-    if let Some(reason) = &rel.unavailable {
+    h.push_str(&patterns(job));
+    if let Some(reason) = &job.unavailable {
         h.push_str(&format!("<div class=\"warn\" style=\"margin-top:6px\">{} Nothing is planned until the folder is back.</div></section>", esc(reason)));
         return h;
     }
-    for w in &rel.warnings {
+    for w in &job.warnings {
         h.push_str(&format!("<div class=\"warn\" style=\"margin-top:6px\">{}</div>", esc(w)));
     }
-    h.push_str(&file_table(rel, globally_gated || rel.gated, show_all));
+    h.push_str(&file_table(job, all_read_only || job.read_only, show_all));
     h.push_str("</section>");
     h
 }
@@ -347,8 +347,8 @@ fn activity(recent: &[Stamped]) -> String {
         let e = &s.event;
         let text = if e.key().is_empty() { e.text() } else { format!("{}: {}", e.key(), e.text()) };
         h.push_str(&format!(
-            "<div class=\"event\"><span class=\"event-age\">{}</span><span class=\"event-kind tag {}\">{}</span><span class=\"event-relation\">{}</span><span class=\"text-medium\">{}</span></div>",
-            esc(&fmt_ago(s.at)), tone_class(e.tone()), esc(e.kind()), esc(e.relation()), esc(&text)
+            "<div class=\"event\"><span class=\"event-age\">{}</span><span class=\"event-kind tag {}\">{}</span><span class=\"event-job\">{}</span><span class=\"text-medium\">{}</span></div>",
+            esc(&fmt_ago(s.at)), tone_class(e.tone()), esc(e.kind()), esc(e.job()), esc(&text)
         ));
     }
     h.push_str("</section>");
@@ -358,7 +358,7 @@ fn activity(recent: &[Stamped]) -> String {
 /// A script that fetches the page every `seconds` seconds and replaces the body in place, so the page updates without a flash. It skips an update while the tab is hidden or text is selected. If a fetch fails, it shows a banner saying the page is stale.
 fn refresh_script(seconds: u64) -> String {
     format!(
-        "<div id=\"unreachable\" class=\"banner bad\" hidden>replica is not answering; this page is stale</div>\
+        "<div id=\"unreachable\" class=\"banner bad\" hidden>location is not answering; this page is stale</div>\
          <script>setInterval(async()=>{{\
          if(document.hidden)return;\
          const sel=window.getSelection();if(sel&&!sel.isCollapsed)return;\
@@ -375,13 +375,13 @@ fn refresh_script(seconds: u64) -> String {
 /// The main page, built from a snapshot and the recent events.
 pub fn main_page(v: &PageData) -> String {
     let report: &Report = &v.snap.report;
-    let states: Vec<RelationState> = report.relations.iter().map(|r| r.state(report.globally_gated)).collect();
-    let mut h = header(v.rt, report.globally_gated);
+    let states: Vec<JobState> = report.jobs.iter().map(|r| r.state(report.all_read_only)).collect();
+    let mut h = header(v.rt, report.all_read_only);
     h.push_str(&status_strip(v, &states));
     h.push_str(&unfinished(v));
-    for (rel, state) in report.relations.iter().zip(&states) {
-        let show_all = v.show_all.as_deref() == Some(rel.name.as_str());
-        h.push_str(&relation_section(rel, state, report.globally_gated, show_all));
+    for (job, state) in report.jobs.iter().zip(&states) {
+        let show_all = v.show_all.as_deref() == Some(job.name.as_str());
+        h.push_str(&job_section(job, state, report.all_read_only, show_all));
     }
     h.push_str(&activity(v.recent));
     h.push_str(&refresh_script(v.dash.refresh));
@@ -396,9 +396,9 @@ pub fn notice_page(title: &str, text: &str, reload: bool) -> String {
     )
 }
 
-/// A relation's history page, listing archived versions newest first. A version has a download link if its blob is still on disk.
-pub fn history_page(rel: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs: &Blobs, all: bool) -> String {
-    let mut h = format!("<header><a href=\"/\">&larr; back</a><span class=\"app-name\">Replica</span><span class=\"text-medium\">history of</span><b>{}</b></header>", esc(rel));
+/// A job's history page, listing archived versions newest first. A version has a download link if its blob is still on disk.
+pub fn history_page(job: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs: &Blobs, all: bool) -> String {
+    let mut h = format!("<header><a href=\"/\">&larr; back</a><span class=\"app-name\">Replica</span><span class=\"text-medium\">history of</span><b>{}</b></header>", esc(job));
     let entries = match entries {
         Ok(e) => e,
         Err(e) => {
@@ -407,15 +407,15 @@ pub fn history_page(rel: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs
         }
     };
     if entries.is_empty() {
-        h.push_str("<section><div class=\"text-light\">Nothing archived for this relation yet. Versions appear here when a sync overwrites or deletes a file.</div></section>");
+        h.push_str("<section><div class=\"text-light\">Nothing archived for this job yet. Versions appear here when a sync overwrites or deletes a file.</div></section>");
         return page("", &h);
     }
     let shown = if all { entries.len() } else { entries.len().min(HISTORY_CAP) };
     h.push_str(&format!(
-        "<section><div class=\"section-header\"><b>Saved versions</b><span class=\"text-medium\">{}, newest first. To restore one, download it and put it back where the relation expects it; a one-way relation reverts a file restored on its downstream side.</span></div>",
+        "<section><div class=\"section-header\"><b>Saved versions</b><span class=\"text-medium\">{}, newest first. To restore one, download it and put it back where the job expects it; a one-way job reverts a file restored on its downstream side.</span></div>",
         plural(entries.len(), "version"),
     ));
-    h.push_str("<table><tr><th>when</th><th>file</th><th>replica</th><th>path</th><th>reason</th><th>content</th><th></th></tr>");
+    h.push_str("<table><tr><th>when</th><th>file</th><th>location</th><th>path</th><th>reason</th><th>content</th><th></th></tr>");
     for e in &entries[..shown] {
         let digest = hex(&e.hash);
         let download = if blobs.has(&e.hash) {
@@ -426,28 +426,28 @@ pub fn history_page(rel: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs
         };
         h.push_str(&format!(
             "<tr><td title=\"{}\">{}</td><td>{}</td><td>{}</td><td class=\"text-medium\">{}</td><td>{}</td><td class=\"text-medium\" title=\"content hash {digest}\">{}, {}</td><td>{download}</td></tr>",
-            fmt_ago(e.at), fmt_stamp(e.at), esc(&e.key), esc(&e.replica), esc(&tilde_str(&e.path)),
+            fmt_ago(e.at), fmt_stamp(e.at), esc(&e.key), esc(&e.location), esc(&tilde_str(&e.path)),
             tag(if e.reason == "deleted" { "bad" } else { "warn" }, &e.reason), fmt_size(e.size), &digest[..8],
         ));
     }
     h.push_str("</table>");
     if shown < entries.len() {
-        h.push_str(&format!("<div class=\"more-files\">and {} older; <a href=\"/history?rel={}&all=1\">show all</a></div>", entries.len() - shown, url_encode(rel)));
+        h.push_str(&format!("<div class=\"more-files\">and {} older; <a href=\"/history?job={}&all=1\">show all</a></div>", entries.len() - shown, url_encode(job)));
     }
     h.push_str("</section>");
     page("", &h)
 }
 
-/// The history of a relation as JSON, for the command line.
-pub fn history_json(rel: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs: &Blobs) -> String {
+/// The history of a job as JSON, for the command line.
+pub fn history_json(job: &str, entries: Result<Vec<ArchiveEntry>, String>, blobs: &Blobs) -> String {
     match entries {
-        Err(e) => format!("{{\"relation\":{},\"error\":{}}}", json_str(rel), json_str(&e)),
+        Err(e) => format!("{{\"job\":{},\"error\":{}}}", json_str(job), json_str(&e)),
         Ok(entries) => {
             let items: Vec<String> = entries.iter().map(|e| format!(
-                "{{\"at\":{},\"key\":{},\"replica\":{},\"path\":{},\"reason\":{},\"size\":{},\"hash\":{},\"available\":{}}}",
-                super::status::epoch_secs(e.at), json_str(&e.key), json_str(&e.replica), json_str(&e.path), json_str(&e.reason), e.size, json_str(&hex(&e.hash)), blobs.has(&e.hash),
+                "{{\"at\":{},\"key\":{},\"location\":{},\"path\":{},\"reason\":{},\"size\":{},\"hash\":{},\"available\":{}}}",
+                super::status::epoch_secs(e.at), json_str(&e.key), json_str(&e.location), json_str(&e.path), json_str(&e.reason), e.size, json_str(&hex(&e.hash)), blobs.has(&e.hash),
             )).collect();
-            format!("{{\"relation\":{},\"versions\":[{}]}}", json_str(rel), items.join(","))
+            format!("{{\"job\":{},\"versions\":[{}]}}", json_str(job), items.join(","))
         }
     }
 }

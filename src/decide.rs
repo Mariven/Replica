@@ -1,30 +1,30 @@
-//! The decision for a key: what each of its replicas should hold, given their transitions and the relation's policy.
+//! The decision for a key: what each of its locations should hold, given their transitions and the job's policy.
 //!
 //! Each rule in docs/design.md is marked below by its name, either on a function or on a comment inside `decide`: Voice, Admit, Hold, Contest, Stand, Conform, Resolve, Operation.
-//! A replica is decided from the bases and observations of the key alone, so replicas can be visited in any order.
-//! The result is an assignment, which says whether each replica keeps its current state, receives new content, or has its file deleted. Held replicas are listed with the reason.
+//! A location is decided from the records and observations of the key alone, so locations can be visited in any order.
+//! The result is an assignment, which says whether each location keeps its current state, receives new content, or has its file deleted. Held locations are listed with the reason.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::flow::{Flow, Kind, Policy, Property, Rule};
-use crate::observe::{Basis, Hash, Observation, Snapshot, Transition, classify};
+use crate::observe::{Recorded, Hash, Observation, Snapshot, Transition, classify};
 
-/// A replica of a key, with its recorded basis and what this cycle observed there.
+/// A location of a key, with its recorded recorded and what this cycle observed there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub id: String,
-    pub site: String,
+    pub side: String,
     pub path: PathBuf,
-    pub basis: Basis,
+    pub recorded: Recorded,
     pub observation: Observation,
 }
 
 impl Slot {
-    /// How the file changed since its basis was recorded.
+    /// How the file changed since its recorded was recorded.
     pub fn transition(&self) -> Transition {
-        classify(&self.basis, &self.observation)
+        classify(&self.recorded, &self.observation)
     }
 
     /// The observed snapshot, if the file is present.
@@ -34,7 +34,7 @@ impl Slot {
 
     /// True if the file is present and still matches its recorded snapshot, so its content is the last synced version.
     fn settled(&self) -> bool {
-        self.basis.snapshot().is_some() && self.transition() == Transition::Unchanged && self.snapshot().is_some()
+        self.recorded.snapshot().is_some() && self.transition() == Transition::Unchanged && self.snapshot().is_some()
     }
 
     /// True if the cycle could not read the file.
@@ -48,16 +48,16 @@ impl Slot {
     }
 }
 
-/// All replicas of a key.
+/// All locations of a key.
 #[derive(Clone, Debug)]
 pub struct Situation {
     pub slots: Vec<Slot>,
 }
 
-/// A changed replica's request to its peers: take its content, or delete the file.
+/// A changed location's request to its peers: take its content, or delete the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proposal {
-    /// The content with this hash, as held by replica `from`.
+    /// The content with this hash, as held by location `from`.
     Content { from: String, hash: Hash },
     Absent,
 }
@@ -72,19 +72,19 @@ impl Proposal {
     }
 }
 
-/// The state a replica should be in after the plan runs.
+/// The state a location should be in after the plan runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Desired {
     Keep,
-    /// The content with this hash, taken from replica `from`. When `sync_times` is on, the write also copies the mtime of `from`.
+    /// The content with this hash, taken from location `from`. When `copy_times` is on, the write also copies the mtime of `from`.
     Content { from: String, hash: Hash },
     Absent,
 }
 
-/// A write or delete that brings a replica to its desired state.
+/// A write or delete that brings a location to its desired state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Write the content with this hash to replica `to`. The mtime, if copied, comes from replica `from`.
+    /// Write the content with this hash to location `to`. The mtime, if copied, comes from location `from`.
     Write { to: String, hash: Hash, from: String },
     Delete { at: String },
 }
@@ -92,41 +92,41 @@ pub enum Op {
 /// The decision for a key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Assignment {
-    /// The desired state of each replica, by id. Held replicas are left out.
+    /// The desired state of each location, by id. Held locations are left out.
     pub desired: BTreeMap<String, Desired>,
-    /// The held replicas and the reason for each, in slot order.
-    pub held: Vec<(String, String)>,
+    /// The held locations and the reason for each, in slot order.
+    pub skipped: Vec<(String, String)>,
 }
 
 impl Assignment {
-    /// The writes and deletes that take each replica from what was observed to its desired state.
+    /// The writes and deletes that take each location from what was observed to its desired state.
     pub fn ops(&self, situation: &Situation) -> Vec<Op> {
         situation.slots.iter().filter_map(|slot| operation(slot, self.desired.get(&slot.id)?)).collect()
     }
 
-    /// True if the replica with this id is held.
-    pub fn is_held(&self, id: &str) -> bool {
-        self.held.iter().any(|(h, _)| h == id)
+    /// True if the location with this id is held.
+    pub fn is_skipped(&self, id: &str) -> bool {
+        self.skipped.iter().any(|(h, _)| h == id)
     }
 }
 
-/// Decide what each replica of a key should hold under the relation's policy.
+/// Decide what each location of a key should hold under the job's policy.
 pub fn decide(policy: &Policy, situation: &Situation) -> Assignment {
     let slots = &situation.slots;
-    let established = slots.iter().any(|s| s.basis.is_recorded());
-    let proposals: Vec<Option<Proposal>> = slots.iter().map(|s| voice(s, established)).collect();
+    let established = slots.iter().any(|s| s.recorded.is_recorded());
+    let proposals: Vec<Option<Proposal>> = slots.iter().map(|s| proposal_of(s, established)).collect();
     let unreadable: Vec<&Slot> = slots.iter().filter(|s| s.unreadable()).collect();
     let mut out = Assignment::default();
     for (ti, target) in slots.iter().enumerate() {
         if let Observation::Unreadable(e) = &target.observation {
-            out.held.push((target.id.clone(), format!("unreadable: {e}")));
+            out.skipped.push((target.id.clone(), format!("unreadable: {e}")));
             continue;
         }
         let own = proposals[ti].as_ref();
-        // Hold: if the flow carries the target's proposal to an unreadable peer, the target is held as well. Its basis is left alone, so the change is still pending when the peer can be read again.
+        // Hold: if the flow carries the target's proposal to an unreadable peer, the target is held as well. Its recorded is left alone, so the change is still pending when the peer can be read again.
         if let Some(p) = own {
             if let Some(u) = unreadable.iter().find(|u| travels(&policy.flow, target, p, u)) {
-                out.held.push((target.id.clone(), format!("waiting on {}: unreadable", u.id)));
+                out.skipped.push((target.id.clone(), format!("waiting on {}: unreadable", u.id)));
                 continue;
             }
         }
@@ -164,14 +164,14 @@ pub fn decide(policy: &Policy, situation: &Situation) -> Assignment {
         match resolve(&policy.resolve, &candidates) {
             Ok(Proposal::Content { from, hash }) => { out.desired.insert(target.id.clone(), Desired::Content { from, hash }); }
             Ok(Proposal::Absent) => { out.desired.insert(target.id.clone(), Desired::Absent); }
-            Err(reason) => out.held.push((target.id.clone(), reason)),
+            Err(reason) => out.skipped.push((target.id.clone(), reason)),
         }
     }
     out
 }
 
-/// Voice: the proposal a replica makes from its transition. A replica where a file appeared proposes its content only if no replica of the key has a record yet. Otherwise it conforms to its peers.
-fn voice(slot: &Slot, established: bool) -> Option<Proposal> {
+/// Voice: the proposal a location makes from its transition. A location where a file appeared proposes its content only if no location of the key has a record yet. Otherwise it conforms to its peers.
+fn proposal_of(slot: &Slot, established: bool) -> Option<Proposal> {
     let content = || slot.snapshot().map(|s| Proposal::Content { from: slot.id.clone(), hash: s.hash });
     match slot.transition() {
         Transition::Edited | Transition::Recreated => content(),
@@ -182,7 +182,7 @@ fn voice(slot: &Slot, established: bool) -> Option<Proposal> {
 }
 
 /// Admit: the edge kinds along which a proposal can reach a target, given what was observed at the target. An unreadable target admits the kinds for a present file and for a missing one, since it is unknown whether the file exists.
-fn admitting(proposal: &Proposal, target: &Observation) -> &'static [Kind] {
+fn admitted_kinds(proposal: &Proposal, target: &Observation) -> &'static [Kind] {
     match (proposal, target) {
         (Proposal::Content { .. }, Observation::Present(_)) => &[Kind::Edit],
         (Proposal::Content { .. }, Observation::Missing) => &[Kind::Create],
@@ -192,9 +192,9 @@ fn admitting(proposal: &Proposal, target: &Observation) -> &'static [Kind] {
     }
 }
 
-/// True if the flow carries the proposal from the site of `from` to the site of `to` along an edge of an admitted kind.
+/// True if the flow carries the proposal from the side of `from` to the side of `to` along an edge of an admitted kind.
 fn travels(flow: &Flow, from: &Slot, proposal: &Proposal, to: &Slot) -> bool {
-    admitting(proposal, &to.observation).iter().any(|k| flow.carries(*k, &from.site, &to.site))
+    admitted_kinds(proposal, &to.observation).iter().any(|k| flow.carries(*k, &from.side, &to.side))
 }
 
 /// Resolve: if the candidates all have the same value, the target takes it. Otherwise a candidate wins if it beats each candidate with a different value under the rules. If none does, the result is a conflict and the target is held.
@@ -218,17 +218,17 @@ fn beats(rules: &[Rule], w: &Slot, o: &Slot) -> bool {
     for rule in rules {
         match rule {
             Rule::Beats { winner, loser } => {
-                if *winner == w.site && *loser == o.site {
+                if *winner == w.side && *loser == o.side {
                     return true;
                 }
-                if *winner == o.site && *loser == w.site {
+                if *winner == o.side && *loser == w.side {
                     return false;
                 }
             }
             Rule::Compare { pair, by } => {
                 let covers = match pair {
                     None => true,
-                    Some((x, y)) => (*x == w.site && *y == o.site) || (*x == o.site && *y == w.site),
+                    Some((x, y)) => (*x == w.side && *y == o.side) || (*x == o.side && *y == w.side),
                 };
                 if covers {
                     if let Some(decided) = property_beats(*by, w, o) {
@@ -245,8 +245,8 @@ fn beats(rules: &[Rule], w: &Slot, o: &Slot) -> bool {
 fn property_beats(by: Property, w: &Slot, o: &Slot) -> Option<bool> {
     let order = match (w.snapshot(), o.snapshot()) {
         (Some(ws), Some(os)) => match by {
-            Property::Mtime => ws.mtime.cmp(&os.mtime),
-            Property::Size => ws.size.cmp(&os.size),
+            Property::Newer => ws.mtime.cmp(&os.mtime),
+            Property::Larger => ws.size.cmp(&os.size),
             Property::Name => o.file_name().cmp(&w.file_name()),
         },
         (Some(_), None) => Ordering::Greater,
@@ -260,7 +260,7 @@ fn property_beats(by: Property, w: &Slot, o: &Slot) -> Option<bool> {
     }
 }
 
-/// Operation: the write or delete that brings a replica to its desired state, or None if it is already there.
+/// Operation: the write or delete that brings a location to its desired state, or None if it is already there.
 fn operation(slot: &Slot, desired: &Desired) -> Option<Op> {
     match (desired, &slot.observation) {
         (Desired::Content { from, hash }, Observation::Present(snap)) => (snap.hash != *hash).then(|| Op::Write { to: slot.id.clone(), hash: *hash, from: from.clone() }),
@@ -270,7 +270,7 @@ fn operation(slot: &Slot, desired: &Desired) -> Option<Op> {
     }
 }
 
-/// The operations as text with replica ids, in the form the intent row stores.
+/// The operations as text with location ids, in the form the intent row stores.
 pub fn describe_ops(ops: &[Op]) -> String {
     ops.iter().map(|op| match op {
         Op::Write { to, hash, from } => format!("write {to} <- {from} ({})", crate::observe::short_hash(hash)),
@@ -312,12 +312,12 @@ mod tests {
         Snapshot { mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(mtime_s), size: 1, hash: [hash; 32] }
     }
 
-    fn slot(id: &str, site: &str, basis: Basis, observation: Observation) -> Slot {
-        Slot { id: id.into(), site: site.into(), path: PathBuf::from(format!("/{id}/f.txt")), basis, observation }
+    fn slot(id: &str, side: &str, recorded: Recorded, observation: Observation) -> Slot {
+        Slot { id: id.into(), side: side.into(), path: PathBuf::from(format!("/{id}/f.txt")), recorded, observation }
     }
 
-    fn rec(hash: u8, mtime_s: u64) -> Basis {
-        Basis::Snapshot(snap(hash, mtime_s))
+    fn rec(hash: u8, mtime_s: u64) -> Recorded {
+        Recorded::Snapshot(snap(hash, mtime_s))
     }
 
     fn present(hash: u8, mtime_s: u64) -> Observation {
@@ -340,10 +340,10 @@ mod tests {
         Op::Delete { at: at.into() }
     }
 
-    /// Decide a key and return its operations and the ids of the held replicas.
+    /// Decide a key and return its operations and the ids of the held locations.
     fn run(p: &Policy, s: &Situation) -> (Vec<Op>, Vec<String>) {
         let a = decide(p, s);
-        (a.ops(s), a.held.iter().map(|(id, _)| id.clone()).collect())
+        (a.ops(s), a.skipped.iter().map(|(id, _)| id.clone()).collect())
     }
 
     #[test]
@@ -353,9 +353,9 @@ mod tests {
             slot("b", "b", rec(1, 100), present(3, 300)),
         ]);
         // Both files have size 1, so the size rule ties and mtime picks b.
-        assert_eq!(run(&policy("a <-> b [edit]", "size; mtime"), &s).0, vec![copy("b", "a", 3)]);
-        assert_eq!(run(&policy("a <-> b [edit]", "size; a > b"), &s).0, vec![copy("a", "b", 2)]);
-        assert_eq!(run(&policy("a <-> b [edit]", "size"), &s).1, vec!["a", "b"]);
+        assert_eq!(run(&policy("a <-> b [edit]", "larger; newer"), &s).0, vec![copy("b", "a", 3)]);
+        assert_eq!(run(&policy("a <-> b [edit]", "larger; a > b"), &s).0, vec![copy("a", "b", 2)]);
+        assert_eq!(run(&policy("a <-> b [edit]", "larger"), &s).1, vec!["a", "b"]);
     }
 
     #[test]
@@ -367,24 +367,24 @@ mod tests {
         ]);
         let a = decide(&policy("a -> {b, c} [edit]", ""), &s);
         assert_eq!(a.ops(&s), vec![copy("a", "c", 2)]);
-        assert_eq!(a.held, vec![("a".to_string(), "waiting on b: unreadable".to_string()), ("b".to_string(), "unreadable: is a directory".to_string())]);
+        assert_eq!(a.skipped, vec![("a".to_string(), "waiting on b: unreadable".to_string()), ("b".to_string(), "unreadable: is a directory".to_string())]);
         // Here the only edge runs from c to a. Since a's edit cannot reach b, a is not held. Instead c overwrites the edit.
         let a = decide(&policy("c -> a [edit]", ""), &s);
         assert_eq!(a.ops(&s), vec![copy("c", "a", 1)]);
-        assert_eq!(a.held, vec![("b".to_string(), "unreadable: is a directory".to_string())]);
+        assert_eq!(a.skipped, vec![("b".to_string(), "unreadable: is a directory".to_string())]);
         // b is unreadable, so it offers no content. a is settled and makes no proposal, so a is not held either.
         let a = decide(&policy("a <-> b [edit]", ""), &sit(vec![
             slot("a", "a", rec(1, 100), present(1, 100)),
             slot("b", "b", rec(1, 100), Observation::Unreadable("denied".into())),
         ]));
         assert!(a.ops(&sit(vec![])).is_empty());
-        assert_eq!(a.held, vec![("b".to_string(), "unreadable: denied".to_string())]);
+        assert_eq!(a.skipped, vec![("b".to_string(), "unreadable: denied".to_string())]);
         // A deletion at a is held the same way when a delete edge leads to the unreadable peer.
         let a = decide(&policy("a <-> b [edit]; a -> b [delete]", ""), &sit(vec![
             slot("a", "a", rec(1, 100), Observation::Missing),
             slot("b", "b", rec(1, 100), Observation::Unreadable("denied".into())),
         ]));
-        assert_eq!(a.held, vec![("a".to_string(), "waiting on b: unreadable".to_string()), ("b".to_string(), "unreadable: denied".to_string())]);
+        assert_eq!(a.skipped, vec![("a".to_string(), "waiting on b: unreadable".to_string()), ("b".to_string(), "unreadable: denied".to_string())]);
     }
 
     #[test]
@@ -403,7 +403,7 @@ mod tests {
             slot("dest", "dest", rec(1, 100), present(3, 300)),
         ]);
         assert_eq!(run(&policy("source <-> dest [edit]", ""), &s).1, vec!["source", "dest"]);
-        assert_eq!(run(&policy("source <-> dest [edit]", "source mtime dest"), &s).0, vec![copy("dest", "source", 3)]);
+        assert_eq!(run(&policy("source <-> dest [edit]", "source newer dest"), &s).0, vec![copy("dest", "source", 3)]);
         assert_eq!(run(&policy("source <-> dest [edit]", "source > dest"), &s).0, vec![copy("source", "dest", 2)]);
     }
 
@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn three_sites_conflict_only_where_paths_meet() {
+    fn three_sides_conflict_only_where_paths_meet() {
         let s = sit(vec![
             slot("a", "a", rec(1, 100), present(2, 200)),
             slot("b", "b", rec(1, 100), present(3, 300)),
@@ -430,7 +430,7 @@ mod tests {
         ]);
         let a = decide(&policy("a -> b [edit]; {a, b} -> c [edit]", ""), &s);
         assert_eq!(a.ops(&s), vec![copy("a", "b", 2)]);
-        assert_eq!(a.held, vec![("c".to_string(), "conflict: a vs b (no rule decides)".to_string())]);
+        assert_eq!(a.skipped, vec![("c".to_string(), "conflict: a vs b (no rule decides)".to_string())]);
         assert_eq!(run(&policy("a -> b [edit]; {a, b} -> c [edit]", "a > b"), &s).0, vec![copy("a", "b", 2), copy("a", "c", 2)]);
         assert_eq!(run(&policy("a -> b [edit]; {a, b} -> c [edit]", "b > a"), &s).0, vec![copy("a", "b", 2), copy("b", "c", 3)]);
     }
@@ -452,14 +452,14 @@ mod tests {
             slot("dest", "dest", rec(1, 100), present(2, 300)),
         ]);
         let a = decide(&policy("source <-> dest [edit]", ""), &s);
-        assert!(a.ops(&s).is_empty() && a.held.is_empty());
+        assert!(a.ops(&s).is_empty() && a.skipped.is_empty());
     }
 
     #[test]
     fn late_join_conforms_instead_of_proposing() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(1, 100)),
-            slot("dest", "dest", Basis::None, present(9, 999)),
+            slot("dest", "dest", Recorded::None, present(9, 999)),
         ]);
         assert_eq!(run(&policy("source <-> dest [edit]", ""), &s).0, vec![copy("source", "dest", 1)]);
         assert!(run(&policy("dest -> source [edit]", ""), &s).0.is_empty());
@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn a_file_recreated_over_a_tombstone_proposes_like_an_edit() {
         let s = sit(vec![
-            slot("source", "source", Basis::Tombstone, present(5, 500)),
+            slot("source", "source", Recorded::Deleted, present(5, 500)),
             slot("dest", "dest", rec(1, 100), present(1, 100)),
         ]);
         assert_eq!(run(&policy("source <-> dest [edit]", ""), &s).0, vec![copy("source", "dest", 5)]);
@@ -477,29 +477,29 @@ mod tests {
     #[test]
     fn first_run_seeds_identical_content_and_contests_differing() {
         let same = sit(vec![
-            slot("source", "source", Basis::None, present(1, 100)),
-            slot("dest", "dest", Basis::None, present(1, 200)),
+            slot("source", "source", Recorded::None, present(1, 100)),
+            slot("dest", "dest", Recorded::None, present(1, 200)),
         ]);
         assert!(run(&policy("source <-> dest [edit]", ""), &same).0.is_empty());
         let differ = sit(vec![
-            slot("source", "source", Basis::None, present(1, 100)),
-            slot("dest", "dest", Basis::None, present(2, 200)),
+            slot("source", "source", Recorded::None, present(1, 100)),
+            slot("dest", "dest", Recorded::None, present(2, 200)),
         ]);
         assert_eq!(run(&policy("source <-> dest [edit]", ""), &differ).1, vec!["source", "dest"]);
-        assert_eq!(run(&policy("source <-> dest [edit]", "mtime"), &differ).0, vec![copy("dest", "source", 2)]);
+        assert_eq!(run(&policy("source <-> dest [edit]", "newer"), &differ).0, vec![copy("dest", "source", 2)]);
     }
 
     #[test]
     fn creation_needs_a_create_edge() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(2, 200)),
-            slot("dest", "dest", Basis::None, Observation::Missing),
+            slot("dest", "dest", Recorded::None, Observation::Missing),
         ]);
         assert!(run(&policy("source <-> dest [edit]", ""), &s).0.is_empty());
         assert_eq!(run(&policy("source <-> dest [edit]; source -> dest [create]", ""), &s).0, vec![copy("source", "dest", 2)]);
         let settled = sit(vec![
             slot("source", "source", rec(1, 100), present(1, 100)),
-            slot("dest", "dest", Basis::None, Observation::Missing),
+            slot("dest", "dest", Recorded::None, Observation::Missing),
         ]);
         assert_eq!(run(&policy("source -> dest [create]", ""), &settled).0, vec![copy("source", "dest", 1)]);
     }
@@ -523,7 +523,7 @@ mod tests {
         ]);
         let contested = policy("source <-> dest [edit delete]; dest -> source [create]", "");
         assert_eq!(run(&contested, &s).1, vec!["source", "dest"]);
-        let newer = policy("source <-> dest [edit delete]; dest -> source [create]", "mtime");
+        let newer = policy("source <-> dest [edit delete]; dest -> source [create]", "newer");
         assert_eq!(run(&newer, &s).0, vec![copy("dest", "source", 2)]);
         let one_way = policy("source <-> dest [edit]; source -> dest [delete]", "");
         assert_eq!(run(&one_way, &s).0, vec![delete("dest")]);
@@ -534,13 +534,13 @@ mod tests {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(1, 100)),
             slot("dest[project=a]", "dest", rec(1, 100), present(2, 999)),
-            slot("dest[project=b]", "dest", Basis::None, Observation::Missing),
+            slot("dest[project=b]", "dest", Recorded::None, Observation::Missing),
         ]);
         assert_eq!(run(&policy("source -> dest [edit create]", ""), &s).0, vec![copy("source", "dest[project=a]", 1), copy("source", "dest[project=b]", 1)]);
     }
 
     #[test]
-    fn replicas_of_one_site_sync_through_a_cycle() {
+    fn locations_of_one_side_sync_through_a_cycle() {
         let s = sit(vec![
             slot("source", "source", rec(1, 100), present(1, 100)),
             slot("dest[x]", "dest", rec(1, 100), present(2, 200)),
@@ -553,7 +553,7 @@ mod tests {
             slot("dest[y]", "dest", rec(1, 100), present(3, 300)),
         ]);
         assert_eq!(run(&policy("source <-> dest [edit]", ""), &both).1, vec!["source", "dest[x]", "dest[y]"]);
-        assert_eq!(run(&policy("source <-> dest [edit]", "dest mtime dest"), &both).0, vec![copy("dest[y]", "source", 3), copy("dest[y]", "dest[x]", 3)]);
+        assert_eq!(run(&policy("source <-> dest [edit]", "dest newer dest"), &both).0, vec![copy("dest[y]", "source", 3), copy("dest[y]", "dest[x]", 3)]);
     }
 
     #[test]
@@ -563,12 +563,12 @@ mod tests {
             slot("a", "a", rec(1, 100), Observation::Present(big)),
             slot("b", "b", rec(1, 100), present(3, 100)),
         ]);
-        assert_eq!(run(&policy("a <-> b [edit]", "size"), &s).0, vec![copy("a", "b", 2)]);
+        assert_eq!(run(&policy("a <-> b [edit]", "larger"), &s).0, vec![copy("a", "b", 2)]);
         let mut named = s.clone();
         named.slots[0].path = "/a/zeta.txt".into();
         named.slots[1].path = "/b/alpha.txt".into();
         assert_eq!(run(&policy("a <-> b [edit]", "a name b"), &named).0, vec![copy("b", "a", 3)]);
-        assert_eq!(run(&policy("a <-> b [edit]", "mtime"), &s).1, vec!["a", "b"]);
+        assert_eq!(run(&policy("a <-> b [edit]", "newer"), &s).1, vec!["a", "b"]);
     }
 
     #[test]
